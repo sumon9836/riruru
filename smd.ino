@@ -10,6 +10,24 @@
  * v2 পরিবর্তন: burst-fire heater (BT136+MOC3021), motor kick-start, overshoot/dt/PID বাগ ফিক্স,
  *             reed auto ON/OFF, সেন্সর 0°C গার্ড, calibration table NVS + serial এ এডিটযোগ্য।
  *
+ * v3 নতুন:
+ *   1) CHANNEL PRESET: ৪টি চ্যানেল (CH1..CH4), প্রতিটিতে আলাদা Temp + Fan সেভ থাকে (NVS)।
+ *        Temp encoder বাটন (ছোট চাপ) = পরের চ্যানেল
+ *        Fan  encoder বাটন (ছোট চাপ) = আগের চ্যানেল
+ *      চ্যানেল বদলালেই সেই চ্যানেলের Temp/Fan অটো সেট হয়। এনকোডার ঘোরালে বর্তমান
+ *      চ্যানেলেই নতুন মান অটো-সেভ হয়। শেষ ব্যবহৃত চ্যানেল রিবুটের পরেও মনে থাকে।
+ *   2) AUTO-OFF টাইমার: কোনো ইনপুট না এলে (ডিফল্ট ২০ মিনিট) গান নিজে ঠান্ডা মোডে যায়;
+ *      শেষ ৩০ সেকেন্ড টপ বারে কাউন্টডাউন + বিপ। (০ = বন্ধ)
+ *   3) BUZZER MUTE (FAULT বিপ সবসময় বাজবে)।
+ *   4) হিটার ব্যবহারের মোট সময় (ঘণ্টা) কাউন্টার - মেইনটেনেন্সের জন্য।
+ *   5) চ্যানেল বদলের সময় স্ক্রিনে বড় "CHANNEL" ওভারলে, ইনফো এরিয়ায় CHx ব্যাজ।
+ *   6) Calibration মেনু এখন আইটেম-সিলেক্ট স্টাইল: Offset / Fan min / Airflow cal /
+ *      Auto-off / Buzzer। Serial এ নতুন কমান্ড: ch, chset, chlist, chreset, autooff, mute।
+ *
+ * Calibration মেনু: দুই encoder বাটন একসাথে ২ সেকেন্ড চেপে ধরুন।
+ *      Fan বাটন (ছোট চাপ) = পরের আইটেম, যেকোনো encoder ঘোরালে মান বদলায়,
+ *      Temp বাটন (ছোট চাপ) = সেভ করে বের হওয়া।
+ *
  * Wiring নোট:
  *   Heater : GPIO26 -> 1k -> NPN বেস (BC547/2N2222) + বেস-GND 10k;
  *            5V -> 220R -> MOC3021 পিন1, MOC পিন2 -> NPN কালেক্টর, এমিটার GND.
@@ -85,10 +103,19 @@
 #define ENC_TEMP_INVERT  false  // ঘোরানোর দিক উল্টা হলে true
 #define ENC_FAN_INVERT   false
 
+#define NUM_CH           4      // চ্যানেল প্রিসেট সংখ্যা
+#define AUTO_OFF_DEFAULT_MIN 20 // ইনপুট না এলে এত মিনিট পর অটো-অফ (০ = বন্ধ)
+#define AUTO_OFF_WARN_MS 30000  // শেষ এত ms এ কাউন্টডাউন/বিপ
+#define SHORT_PRESS_MS   700    // এর চেয়ে ছোট চাপ = "ছোট চাপ"
+
 // Setpoint / fan
 const int SET_MIN_C = 100, SET_MAX_C = 500, SET_STEP_C = 5;
 const int FAN_MIN_PCT = 10, FAN_MAX_PCT = 100, FAN_STEP_PCT = 5;
 const int FAN_DISPLAY_MIN = 10;          // 10% display -> fanActualMin% actual
+
+// চ্যানেলের ডিফল্ট প্রিসেট (প্রথম বুটে; পরে নিজের মতো বদলান)
+const int CH_DEF_SET[NUM_CH] = {180, 250, 320, 380};
+const int CH_DEF_FAN[NUM_CH] = { 40,  50,  60,  70};
 
 // Heating power (heater duty %)
 const float PEAK_MAX_DUTY      = 100.0f; // Peak এ সর্বোচ্চ (হার্ড ক্যাপ, safety task ও মানে)
@@ -346,6 +373,13 @@ float Kp = 2.0f, Ki = 0.12f, Kd = 6.0f;     // heater duty % per °C  (নিজ
 bool  settingsDirty = false;
 uint32_t settingsDirtyMs = 0;
 
+// ---- v3: channel presets + extras ----
+int      chSet[NUM_CH], chFan[NUM_CH];      // প্রতি চ্যানেলের Temp / Fan
+int      curCh = 0;                          // বর্তমান চ্যানেল (0..NUM_CH-1)
+int      autoOffMin = AUTO_OFF_DEFAULT_MIN;  // 0 = বন্ধ
+bool     buzzMute = false;
+uint32_t runMin = 0, runAccMs = 0;           // হিটার চালু থাকার মোট মিনিট
+
 static void markDirty(uint32_t now) { settingsDirty = true; settingsDirtyMs = now; }
 static void saveSettings() {
   prefs.putInt("set", setpointC);   prefs.putInt("fan", fanCmdPct);
@@ -353,6 +387,15 @@ static void saveSettings() {
   prefs.putBool("cal", g_calOn);
   prefs.putFloat("kp", Kp); prefs.putFloat("ki", Ki); prefs.putFloat("kd", Kd);
   prefs.putBytes("tbl", calRealTbl, sizeof(calRealTbl));
+  char k[8];
+  for (int i = 0; i < NUM_CH; i++) {
+    snprintf(k, sizeof k, "c%dt", i); prefs.putInt(k, chSet[i]);
+    snprintf(k, sizeof k, "c%df", i); prefs.putInt(k, chFan[i]);
+  }
+  prefs.putInt("ch", curCh);
+  prefs.putInt("aoff", autoOffMin);
+  prefs.putBool("mute", buzzMute);
+  prefs.putUInt("runm", runMin);
   settingsDirty = false;
 }
 static void loadSettings() {
@@ -370,8 +413,25 @@ static void loadSettings() {
     for (int i = 0; i < 3; i++) for (int j = 0; j < 9; j++) if (tmp[i][j] < 0 || tmp[i][j] > 900) ok = false;
     if (ok) memcpy(calRealTbl, tmp, sizeof(tmp));
   }
+
+  // ---- v3: channels ----
+  char k[8];
+  for (int i = 0; i < NUM_CH; i++) {
+    snprintf(k, sizeof k, "c%dt", i); chSet[i] = constrain(prefs.getInt(k, CH_DEF_SET[i]), SET_MIN_C, SET_MAX_C);
+    snprintf(k, sizeof k, "c%df", i); chFan[i] = constrain(prefs.getInt(k, CH_DEF_FAN[i]), FAN_MIN_PCT, FAN_MAX_PCT);
+  }
+  if (!prefs.isKey("ch")) {              // পুরনো ফার্মওয়্যার থেকে আপগ্রেড: আগের সেটিং CH1 এ যাবে
+    chSet[0] = setpointC; chFan[0] = fanCmdPct; curCh = 0;
+  } else curCh = constrain(prefs.getInt("ch", 0), 0, NUM_CH - 1);
+  setpointC = chSet[curCh]; fanCmdPct = chFan[curCh];
+  autoOffMin = constrain(prefs.getInt("aoff", AUTO_OFF_DEFAULT_MIN), 0, 120);
+  buzzMute = prefs.getBool("mute", false);
+  runMin = prefs.getUInt("runm", 0);
   g_setpoint = setpointC;
 }
+
+// বর্তমান চ্যানেলে লাইভ Temp/Fan মান লিখে রাখা (এনকোডার ঘোরালে অটো-সেভ)
+static void syncChannel() { chSet[curCh] = setpointC; chFan[curCh] = fanCmdPct; }
 
 // =====================================================================
 //  Rotary encoders (KY-040)  - interrupt, full-step state table
@@ -398,9 +458,10 @@ struct Encoder {
   uint32_t swChangeMs, swPressMs;
   bool swPressedEvent;
   uint32_t lastDetentMs;
+  bool swShortEvent;                 // v3: ছোট চাপ ছাড়ার সময় true
 };
-static Encoder encT = {PIN_ENT_CLK, PIN_ENT_DT, PIN_ENT_SW, ENC_TEMP_INVERT, 0, 0, false, false, 0, 0, false, 0};
-static Encoder encF = {PIN_ENF_CLK, PIN_ENF_DT, PIN_ENF_SW, ENC_FAN_INVERT, 0, 0, false, false, 0, 0, false, 0};
+static Encoder encT = {PIN_ENT_CLK, PIN_ENT_DT, PIN_ENT_SW, ENC_TEMP_INVERT, 0, 0, false, false, 0, 0, false, 0, false};
+static Encoder encF = {PIN_ENF_CLK, PIN_ENF_DT, PIN_ENF_SW, ENC_FAN_INVERT, 0, 0, false, false, 0, 0, false, 0, false};
 
 static void IRAM_ATTR encIsr(void *arg) {
   Encoder *e = (Encoder *)arg;
@@ -437,6 +498,7 @@ static void encPollSwitch(Encoder &e, uint32_t now) {
   if ((now - e.swChangeMs) > 30 && pressed != e.swStable) {
     e.swStable = pressed;
     if (pressed) { e.swPressMs = now; e.swPressedEvent = true; }
+    else if (now - e.swPressMs < SHORT_PRESS_MS) e.swShortEvent = true;   // ছোট চাপ সম্পূর্ণ হলো
   }
 }
 
@@ -477,9 +539,11 @@ static const uint16_t BP_OFF[]     = {55, 70, 55};
 static const uint16_t BP_REACHED[] = {300};
 static const uint16_t BP_DENIED[]  = {40, 60, 40};
 static const uint16_t BP_FAULT[]   = {220, 140, 220, 140, 220};
+static const uint16_t BP_TICK[]    = {25};
 static struct { const uint16_t *p; uint8_t n, i; uint32_t t; } beepS = {nullptr, 0, 0, 0};
 #define BEEP(arr) beepStart(arr, sizeof(arr) / sizeof(arr[0]))
 static void beepStart(const uint16_t *p, uint8_t n) {
+  if (buzzMute && p != BP_FAULT) return;          // mute থাকলেও FAULT বিপ বাজবে
   beepS.p = p; beepS.n = n; beepS.i = 0; beepS.t = millis();
   digitalWrite(PIN_BUZZER, HIGH);
 }
@@ -502,6 +566,9 @@ static bool peakActive = false, peakLocked = false, reachedArmed = true, faultAc
 static uint32_t peakRunMs = 0, coolOkSince = 0, wakeUntil = 0, reachedUntil = 0;
 static uint32_t lastSeq = 0, lastSampleMs = 0, adjustUntil = 0;
 static float lastDuty = 0, holdEst = 30.0f;
+static uint32_t chToastUntil = 0;                 // চ্যানেল ওভারলে কতক্ষণ দেখাবে
+static uint8_t  autoWarnSec = 0;                  // >0 হলে অটো-অফ কাউন্টডাউন চলছে
+static uint32_t lastWarnBeepMs = 0;
 
 struct Pid {
   float integ = 0, lastMeas = NAN, dFilt = 0;
@@ -532,6 +599,16 @@ static uint8_t blLevel = 255;
 static void setBacklight(uint8_t v) { blLevel = v; PWM_WRITE(PIN_TFT_BL, CH_BL, v); }
 static void activity(uint32_t now) { lastActivityMs = now; }
 
+// চ্যানেল বদল: সেই চ্যানেলের সংরক্ষিত Temp + Fan অটো লোড হয়
+static void applyChannel(int c, uint32_t now, bool toast) {
+  curCh = constrain(c, 0, NUM_CH - 1);
+  setpointC = chSet[curCh]; fanCmdPct = chFan[curCh];
+  g_setpoint = setpointC;
+  reachedArmed = true; peakLocked = false;       // নতুন টার্গেটে READY বিপ আবার আসবে
+  markDirty(now); adjustUntil = now + 1300; activity(now);
+  if (toast) { chToastUntil = now + 1500; BEEP(BP_TICK); }
+}
+
 static void startHeating(uint32_t now) {
   mode = M_HEAT;
   pid.reset(); peakActive = false; peakLocked = false; peakRunMs = 0;
@@ -544,6 +621,7 @@ static void startHeating(uint32_t now) {
 static void startCooling(uint32_t now) {
   mode = M_COOL; coolOkSince = 0; lastDuty = 0; peakActive = false;
   activity(now);
+  prefs.putUInt("runm", runMin);          // ব্যবহারের সময় সেভ
   BEEP(BP_OFF);
 }
 
@@ -571,6 +649,17 @@ static void controlUpdate(uint32_t now) {
       const bool wantOn = tq ? (mode != M_HEAT) : (rq > 0);   // touch/serial = toggle, reed = অবস্থা
       if (wantOn && mode != M_HEAT) startHeating(now);        // SLEEP বা COOL থেকে ON
       else if (!wantOn && mode == M_HEAT) startCooling(now);
+    }
+  }
+
+  // ---- v3: auto-off (কোনো ইনপুট না এলে) ----
+  autoWarnSec = 0;
+  if (mode == M_HEAT && autoOffMin > 0) {
+    uint32_t lim = (uint32_t)autoOffMin * 60000UL, idle = now - lastActivityMs;
+    if (idle >= lim) startCooling(now);
+    else if (lim - idle <= AUTO_OFF_WARN_MS) {
+      autoWarnSec = (uint8_t)((lim - idle) / 1000 + 1);
+      if (now - lastWarnBeepMs >= 5000) { lastWarnBeepMs = now; BEEP(BP_DENIED); }
     }
   }
 
@@ -632,6 +721,17 @@ static void controlUpdate(uint32_t now) {
     }
   }
   g_reqHeater = reqH; g_reqFan = reqF; g_reqMs = now;
+}
+
+// হিটার চালু থাকার মোট সময় গোনা (মেইনটেনেন্স কাউন্টার)
+static void runtimeTick(uint32_t now) {
+  static uint32_t last = 0;
+  if (mode == M_HEAT && g_outHeater > 0) { if (last) runAccMs += now - last; last = now; }
+  else last = 0;
+  if (runAccMs >= 60000) {
+    runAccMs -= 60000; runMin++;
+    if (runMin % 10 == 0) prefs.putUInt("runm", runMin);
+  }
 }
 
 // =====================================================================
@@ -906,9 +1006,19 @@ static uint16_t heatColor(float f) {             // green -> yellow -> red
   f = clampf(f, 0, 1);
   return f < 0.5f ? rgb565((int)(f * 2 * 255), 220, 40) : rgb565(255, (int)((1 - (f - 0.5f) * 2) * 220), 30);
 }
+static uint16_t chColor(int i) {                 // প্রতি চ্যানেলের আলাদা রঙ
+  switch (i) {
+    case 0:  return rgb565(80, 200, 255);
+    case 1:  return rgb565(110, 230, 120);
+    case 2:  return rgb565(255, 200, 60);
+    default: return rgb565(255, 110, 90);
+  }
+}
 
 // calibration UI state
 static bool calUi = false;
+static int  calSel = 0;                          // 0 Offset,1 Fan min,2 Airflow,3 Auto-off,4 Buzzer
+#define CAL_ITEMS 5
 
 static void drawTopBar(uint32_t now, bool on, const char *status, uint16_t stCol, bool fanSpin) {
   cv->fillRect(0, 0, SCR_W, 14, 0x0841);
@@ -921,11 +1031,23 @@ static void drawTopBar(uint32_t now, bool on, const char *status, uint16_t stCol
 static void drawInfo(const SensorSnap &s, Mode m, uint32_t now) {
   char b[24];
   if (calUi) {
-    textCenter("CALIBRATION", 64, 98, rgb565(255, 210, 60), 1);
-    snprintf(b, sizeof b, "Offset  %+d C", (int)g_offset); textAt(b, 6, 112, WHITE);
-    snprintf(b, sizeof b, "Fan min %d %%", (int)g_fanMinPct); textAt(b, 6, 124, WHITE);
-    snprintf(b, sizeof b, "Airflow cal: %s", g_calOn ? "ON" : "OFF"); textAt(b, 6, 136, WHITE);
-    snprintf(b, sizeof b, "Raw %.1f C", isnan(s.raw) ? 0.0f : s.raw); textAt(b, 6, 148, rgb565(120, 200, 255));
+    textCenter("CALIBRATION", 64, 96, rgb565(255, 210, 60), 1);
+    char l[CAL_ITEMS][22];
+    snprintf(l[0], 22, "Offset  %+d C", (int)g_offset);
+    snprintf(l[1], 22, "Fan min %d %%", (int)g_fanMinPct);
+    snprintf(l[2], 22, "Airflow cal: %s", g_calOn ? "ON" : "OFF");
+    if (autoOffMin) snprintf(l[3], 22, "Auto-off %d min", autoOffMin);
+    else snprintf(l[3], 22, "Auto-off OFF");
+    snprintf(l[4], 22, "Buzzer: %s", buzzMute ? "MUTE" : "ON");
+    for (int i = 0; i < CAL_ITEMS; i++) {
+      int y = 105 + i * 9;
+      if (i == calSel) cv->fillRect(0, y - 1, SCR_W, 9, rgb565(40, 50, 90));
+      textAt(l[i], 6, y, i == calSel ? WHITE : rgb565(170, 175, 200));
+    }
+    char r[28];
+    snprintf(r, sizeof r, "Raw %.1fC  Use %lu.%luh", isnan(s.raw) ? 0.0f : s.raw,
+             (unsigned long)(runMin / 60), (unsigned long)((runMin % 60) / 6));
+    textAt(r, 6, 151, rgb565(120, 200, 255));
     return;
   }
   // current temp (big)
@@ -947,6 +1069,10 @@ static void drawInfo(const SensorSnap &s, Mode m, uint32_t now) {
   snprintf(b, sizeof b, "%d", setpointC);
   textAt(b, 82, 109, WHITE, 2);
   cv->drawCircle(82 + (int)strlen(b) * 12 + 3, 110, 1, WHITE);
+  // channel badge
+  snprintf(b, sizeof b, "CH%d", curCh + 1);
+  cv->fillRoundRect(103, 98, 24, 10, 3, chColor(curCh));
+  textCenter(b, 115, 99, 0x0000);
 
   // fan bar
   textAt("FAN", 2, 128, rgb565(120, 200, 255));
@@ -976,6 +1102,20 @@ static void drawInfo(const SensorSnap &s, Mode m, uint32_t now) {
   }
 }
 
+// চ্যানেল বদলের সময় বড় ওভারলে
+static void drawChToast(uint32_t now) {
+  if ((int32_t)(chToastUntil - now) <= 0) return;
+  uint16_t col = chColor(curCh);
+  char b[16];
+  cv->fillRoundRect(14, 24, 100, 56, 6, 0x0000);
+  cv->drawRoundRect(14, 24, 100, 56, 6, col);
+  textCenter("CHANNEL", 64, 29, rgb565(150, 160, 190));
+  snprintf(b, sizeof b, "CH%d", curCh + 1);
+  textCenter(b, 64, 39, col, 3);
+  snprintf(b, sizeof b, "%dC  %d%%", setpointC, fanCmdPct);
+  textCenter(b, 64, 67, WHITE);
+}
+
 static uint32_t lastFrameMs = 0;
 static void uiFrame(uint32_t now) {
   float dt = clampf((now - lastFrameMs) / 1000.0f, 0.001f, 0.1f);
@@ -990,6 +1130,7 @@ static void uiFrame(uint32_t now) {
 
   Mood mood;
   const char *status; uint16_t stCol; bool on = (mode == M_HEAT);
+  static char stBuf[16];
   switch (mode) {
     case M_FAULT: mood = MOOD_FAULT; status = "FAULT"; stCol = rgb565(255, 90, 90); break;
     case M_SLEEP: mood = MOOD_SLEEP; status = "SLEEP"; stCol = rgb565(170, 150, 255); break;
@@ -999,6 +1140,10 @@ static void uiFrame(uint32_t now) {
       else if (now < reachedUntil) { mood = MOOD_REACHED; status = "READY"; stCol = rgb565(120, 255, 140); }
       else if (peakActive) { mood = MOOD_PEAK; status = "PEAK POWER"; stCol = rgb565(255, 150, 40); }
       else { mood = MOOD_NORMAL; status = g_outHeater > 1 ? "HEATING" : "HOLD"; stCol = rgb565(110, 240, 190); }
+      if (autoWarnSec) {                                   // অটো-অফ কাউন্টডাউন
+        snprintf(stBuf, sizeof stBuf, "OFF IN %ds", autoWarnSec);
+        status = stBuf; stCol = ((now / 500) & 1) ? rgb565(255, 200, 60) : WHITE;
+      }
   }
   if (mode == M_FAULT && ((now / 400) & 1)) { eyes.bg[0][0] = 190; }   // alarm flash
 
@@ -1015,6 +1160,7 @@ static void uiFrame(uint32_t now) {
   drawMouth(mood, now);
   drawDecor(mood, now);
   if (mood == MOOD_FAULT) textCenter(faultName(g_fault), 64, 80, WHITE);
+  drawChToast(now);
   drawTopBar(now, on, status, stCol, g_outFan > 1);
   drawInfo(sd, mode, now);
 
@@ -1022,36 +1168,58 @@ static void uiFrame(uint32_t now) {
 }
 
 // =====================================================================
-//  User input handling (encoders, calibration combo)
+//  User input handling (encoders, channels, calibration menu)
 // =====================================================================
 static uint32_t comboStartMs = 0;
+static bool comboSeen = false;
 static void handleEncoders(uint32_t now) {
   encPollSwitch(encT, now); encPollSwitch(encF, now);
   int32_t dT = encTake(encT), dF = encTake(encF);
 
   // দুটি encoder button ২ সেকেন্ড চেপে ধরলে calibration মেনু
   if (encT.swStable && encF.swStable) {
+    comboSeen = true;
     if (!comboStartMs) comboStartMs = now;
-    if (!calUi && now - comboStartMs >= 2000) { calUi = true; BEEP(BP_ON); activity(now); }
+    if (!calUi && now - comboStartMs >= 2000) { calUi = true; calSel = 0; BEEP(BP_ON); activity(now); }
   } else comboStartMs = 0;
-  bool tPress = encT.swPressedEvent, fPress = encF.swPressedEvent;
+
+  bool tShort = encT.swShortEvent, fShort = encF.swShortEvent;
+  encT.swShortEvent = encF.swShortEvent = false;
   encT.swPressedEvent = encF.swPressedEvent = false;
+  if (comboSeen) {                                  // combo চলাকালীন/ছাড়ার সময় ছোট-চাপ গণ্য নয়
+    tShort = fShort = false;
+    if (!encT.swStable && !encF.swStable) comboSeen = false;
+  }
 
   if (calUi) {
-    if (dT) { g_offset = constrain((int)g_offset + dT, -100, 100); markDirty(now); activity(now); }
-    if (dF) { g_fanMinPct = constrain((int)g_fanMinPct + dF, 10, 100); markDirty(now); activity(now); }
-    if (fPress && !encT.swStable) { g_calOn = !g_calOn; markDirty(now); }
-    if (tPress && !encF.swStable && comboStartMs == 0) { calUi = false; saveSettings(); BEEP(BP_REACHED); }
+    int d = (int)(dT + dF);
+    if (d) {
+      activity(now);
+      switch (calSel) {
+        case 0: g_offset = constrain((int)g_offset + d, -100, 100); break;
+        case 1: g_fanMinPct = constrain((int)g_fanMinPct + d, 10, 100); break;
+        case 2: g_calOn = (d > 0); break;
+        case 3: autoOffMin = constrain(autoOffMin + d * 5, 0, 120); break;
+        case 4: buzzMute = (d < 0); break;
+      }
+      markDirty(now);
+    }
+    if (fShort) { calSel = (calSel + 1) % CAL_ITEMS; activity(now); }
+    if (tShort) { calUi = false; saveSettings(); BEEP(BP_REACHED); activity(now); }
     return;
   }
 
+  // ---- চ্যানেল বদল ----
+  if (tShort) applyChannel((curCh + 1) % NUM_CH, now, true);
+  else if (fShort) applyChannel((curCh + NUM_CH - 1) % NUM_CH, now, true);
+
   if (dT) {
     setpointC = constrain(setpointC + encSteps(encT, dT, now, 4) * SET_STEP_C, SET_MIN_C, SET_MAX_C);
-    g_setpoint = setpointC; markDirty(now); adjustUntil = now + 1300; activity(now);
+    g_setpoint = setpointC; syncChannel(); markDirty(now); adjustUntil = now + 1300; activity(now);
   }
   if (dF) {
     fanCmdPct = constrain(fanCmdPct + encSteps(encF, dF, now, 2) * FAN_STEP_PCT, FAN_MIN_PCT, FAN_MAX_PCT);
-    markDirty(now); adjustUntil = now + 1300; activity(now);
+    syncChannel(); markDirty(now); adjustUntil = now + 1300; activity(now);
   }
 }
 
@@ -1060,10 +1228,13 @@ static void handleEncoders(uint32_t now) {
 // =====================================================================
 static char sbuf[64]; static uint8_t sidx = 0;
 static void serialCmd(char *l) {
-  float a, b, c; int n, fi, ti, v;
-  if (!strcmp(l, "help")) Serial.println(F("set N | fan N | offset N | fanmin N | cal 0/1 | calrow F T V | caltbl | calreset | pid kp ki kd | on | off | save"));
-  else if (sscanf(l, "set %d", &n) == 1)    { setpointC = constrain(n, SET_MIN_C, SET_MAX_C); g_setpoint = setpointC; markDirty(millis()); }
-  else if (sscanf(l, "fan %d", &n) == 1)    { fanCmdPct = constrain(n, FAN_MIN_PCT, FAN_MAX_PCT); markDirty(millis()); }
+  float a, b, c; int n, fi, ti, v, cn, ct, cf;
+  if (!strcmp(l, "help")) {
+    Serial.println(F("set N | fan N | offset N | fanmin N | cal 0/1 | calrow F T V | caltbl | calreset | pid kp ki kd | on | off | save"));
+    Serial.println(F("ch N(1-4) | chset N T F | chlist | chreset | autooff MIN(0=off) | mute 0/1"));
+  }
+  else if (sscanf(l, "set %d", &n) == 1)    { setpointC = constrain(n, SET_MIN_C, SET_MAX_C); g_setpoint = setpointC; syncChannel(); markDirty(millis()); }
+  else if (sscanf(l, "fan %d", &n) == 1)    { fanCmdPct = constrain(n, FAN_MIN_PCT, FAN_MAX_PCT); syncChannel(); markDirty(millis()); }
   else if (sscanf(l, "offset %d", &n) == 1) { g_offset = constrain(n, -100, 100); markDirty(millis()); }
   else if (sscanf(l, "fanmin %d", &n) == 1) { g_fanMinPct = constrain(n, 10, 100); markDirty(millis()); }
   else if (sscanf(l, "calrow %d %d %d", &fi, &ti, &v) == 3) {
@@ -1074,6 +1245,26 @@ static void serialCmd(char *l) {
   else if (!strcmp(l, "calreset")) { memcpy(calRealTbl, calRealDefault, sizeof(calRealTbl)); markDirty(millis()); }
   else if (sscanf(l, "cal %d", &n) == 1)    { g_calOn = n != 0; markDirty(millis()); }
   else if (sscanf(l, "pid %f %f %f", &a, &b, &c) == 3) { Kp = a; Ki = b; Kd = c; pid.reset(); markDirty(millis()); }
+  else if (!strcmp(l, "chlist")) {
+    for (int i = 0; i < NUM_CH; i++) Serial.printf("CH%d%s: %dC  fan %d%%\n", i + 1, i == curCh ? "*" : " ", chSet[i], chFan[i]);
+  }
+  else if (!strcmp(l, "chreset")) {
+    for (int i = 0; i < NUM_CH; i++) { chSet[i] = CH_DEF_SET[i]; chFan[i] = CH_DEF_FAN[i]; }
+    applyChannel(curCh, millis(), false);
+  }
+  else if (sscanf(l, "chset %d %d %d", &cn, &ct, &cf) == 3) {
+    if (cn >= 1 && cn <= NUM_CH) {
+      chSet[cn - 1] = constrain(ct, SET_MIN_C, SET_MAX_C);
+      chFan[cn - 1] = constrain(cf, FAN_MIN_PCT, FAN_MAX_PCT);
+      if (cn - 1 == curCh) applyChannel(curCh, millis(), false); else markDirty(millis());
+    } else Serial.println(F("range: ch 1-4"));
+  }
+  else if (sscanf(l, "ch %d", &n) == 1) {
+    if (n >= 1 && n <= NUM_CH) applyChannel(n - 1, millis(), true);
+    else Serial.println(F("range: ch 1-4"));
+  }
+  else if (sscanf(l, "autooff %d", &n) == 1) { autoOffMin = constrain(n, 0, 120); markDirty(millis()); }
+  else if (sscanf(l, "mute %d", &n) == 1)    { buzzMute = n != 0; markDirty(millis()); }
   else if (!strcmp(l, "on"))  { if (mode != M_HEAT) toggleReq = true; }
   else if (!strcmp(l, "off")) { if (mode == M_HEAT) toggleReq = true; }
   else if (!strcmp(l, "save")) saveSettings();
@@ -1092,8 +1283,8 @@ static void serialStatus(uint32_t now) {
   lastPrintMs = now;
   SensorSnap s = getSensor();
   static const char *mn[] = {"SLEEP", "HEAT", "COOL", "FAULT"};
-  Serial.printf("mode=%s%s raw=%.1f real=%.1f set=%d heater=%.0f%% fan=%.0f%% fault=%s cpu=%luMHz\n",
-                mn[mode], (mode == M_HEAT && peakActive) ? "/PEAK" : "", s.raw, s.real, setpointC,
+  Serial.printf("mode=%s%s ch=%d raw=%.1f real=%.1f set=%d heater=%.0f%% fan=%.0f%% fault=%s cpu=%luMHz\n",
+                mn[mode], (mode == M_HEAT && peakActive) ? "/PEAK" : "", curCh + 1, s.raw, s.real, setpointC,
                 (float)g_outHeater, (float)g_outFan, faultName(g_fault)[0] ? faultName(g_fault) : "-",
                 (unsigned long)getCpuFrequencyMhz());
 }
@@ -1157,6 +1348,7 @@ void loop() {
   pollOnOff(now);
   handleEncoders(now);
   controlUpdate(now);
+  runtimeTick(now);
 
   if (settingsDirty && now - settingsDirtyMs > 2500 && !calUi) saveSettings();
 
