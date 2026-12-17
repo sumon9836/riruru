@@ -1,71 +1,33 @@
 /*
  * SMD Hot-Air Blower Controller  --  ESP32-WROOM-32 (38-pin DevKit)
- * ---------------------------------------------------------------
- * Hardware : 2x KY-040 encoder (Temp + Fan), ST7735 1.8" 128x160 TFT,
- *            TTP223 touch, magnetic (reed) switch, MAX6675 + K-type,
- *            SSR/MOSFET heater, PWM fan, active buzzer (optional)
+ * Hardware : 2x KY-040 encoder (Temp + Fan), ST7735 1.8" TFT (LANDSCAPE 160x128),
+ *            TTP223 touch, reed switch, MAX6675 + K-type, triac/SSR heater, PWM fan, buzzer
  * Libraries: Adafruit GFX Library, Adafruit ST7735 and ST7789 Library
- *            (ESP32 Arduino core 2.x or 3.x - both supported)
  *
- * v2: burst-fire heater (BT136+MOC3021), motor kick-start, overshoot/dt/PID fixes,
- *     reed auto ON/OFF, 0 C sensor guard, calibration table stored in NVS and
- *     editable over serial.
+ * v5 (this file): NEW DISPLAY SYSTEM
+ *   - Landscape display (160x128).
+ *   - Heater ON / adjusting Temp, Fan / channel change / cooling / fault:
+ *       normal UI only (fan panel + temperature panel + status line). NO robot eyes.
+ *   - SLEEP mode only (touch off, reed switch / holder, auto-off finished):
+ *       pure black background + white robot eyes with many cute animations.
+ *       Mouth / nose / small icons appear only during special animations.
+ *   - Eye color and FX (mouth, nose, Zzz, ?, ! ...) color are editable in Settings.
+ *   - Temp / Fan / Heater / PID / Safety code is unchanged from v4.
  *
- * v3:
- *   1) CHANNEL PRESETS: 4 channels (CH1..CH4), each stores its own Temp + Fan (NVS).
- *        Temp encoder button (short press) = next channel
- *        Fan  encoder button (short press) = previous channel
- *      Turning an encoder auto-saves the new value into the current channel.
- *      The last used channel is restored after reboot.
- *   2) AUTO-OFF timer: with no input for N minutes (default 20) the gun goes to
- *      cooling mode; the last 30 s show a countdown in the top bar + beeps. (0 = off)
- *   3) BUZZER MUTE (FAULT beeps always sound).
- *   4) Heater total run-time counter (hours) for maintenance.
- *   5) Big "CHANNEL" overlay on channel change, CHx badge in the info area.
- *   6) Calibration menu: Offset / Fan min / Airflow cal / Auto-off / Buzzer.
- *      Serial commands: ch, chset, chlist, chreset, autooff, mute.
- *
- * v4 (this file): CUTE ROBOT EYE SYSTEM
- *   - 23 moods (machine-state moods + expression moods)
- *   - random Sleep scenes (deep sleep, dream, yawn, peek, startle ...)
- *   - Idle robot animation while the heater is ON and nobody touches the unit
- *   - quick reaction to Temp up / Temp down / Fan changes
- *   - Temp / Fan / Heater / PID / Safety code is unchanged from v3
- *   Fixes in this merge:
- *     - constrain() macro no longer evaluates encSteps()/prefs.getInt() several times
- *     - tall eyes are clamped so they never overlap the mouth
- *     - look-down on setting change is not applied while sleeping
- *     - safety task stack enlarged (4096 -> 6144)
- *     - drawFanIcon moved before its first use (no forward declaration needed)
- *
- * Calibration menu: hold both encoder buttons together for 2 seconds.
+ * Settings menu: hold both encoder buttons together for 2 seconds.
  *      Fan button (short press)  = next item, turn any encoder to change the value,
  *      Temp button (short press) = save and exit.
  *
- * Wiring notes:
- *   Heater : GPIO26 -> 1k -> NPN base (BC547/2N2222) + 10k base-GND;
- *            5V -> 220R -> MOC3021 pin1, MOC pin2 -> NPN collector, emitter GND.
- *            MOC pin6 -> 330R -> BT136 MT2, MOC pin4 -> gate, 10k gate-MT1.
- *   Fan    : 12V DC motor: GPIO27 -> 100R -> logic-level N-MOSFET gate (10k gate-GND),
- *            flyback diode (SS14/1N5819) + 100nF across the motor, 470uF on the 12V rail.
- *   Power KY-040 and TTP223 from 3.3V (not 5V).
+ * Encoders: Temp button short press = next channel, Fan button short press = previous channel.
  *
- * Architecture (safety is kept separate):
- *   Core 0  safetyTask : the ONLY task that reads the thermocouple and drives the
- *                        Heater + Fan outputs. Control code can only send "requests".
- *                        Over-temp, sensor fault, no-heat-rise and stale-command
- *                        are all latched here. If control hangs, the heater turns off.
- *   Core 1 loop()      : encoders, touch/reed, state machine, PID, TFT UI.
- *   Hardware task-WDT  : if any task hangs the ESP32 resets (add a 10k pulldown on the heater drive).
- *
- * Modes: SLEEP -> (ON) -> HEAT[PEAK|NORMAL] -> (OFF) -> COOL -> SLEEP ; FAULT
+ * Wiring notes: same as v4 (heater GPIO26 -> NPN -> MOC3021 -> BT136, fan GPIO27 -> MOSFET).
  */
 
 #include <Arduino.h>
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
-#include <Fonts/FreeSansBold12pt7b.h>
+#include <Fonts/FreeSansBold9pt7b.h>
 #include <Preferences.h>
 #include <math.h>
 #include "esp_task_wdt.h"
@@ -73,91 +35,79 @@
 // =====================================================================
 //  PIN MAP
 // =====================================================================
-// TFT (VSPI): SCK=18  MOSI(SDA)=23  (hardware SPI)
 #define PIN_TFT_CS     5
 #define PIN_TFT_DC     16
 #define PIN_TFT_RST    17
 #define PIN_TFT_BL     4
-// MAX6675 (bit-bang)
 #define PIN_TC_SCK     22
 #define PIN_TC_CS      21
 #define PIN_TC_SO      19
-// Encoders (KY-040 module has on-board pull-ups)
-#define PIN_ENT_CLK    32   // Temperature encoder
+#define PIN_ENT_CLK    32
 #define PIN_ENT_DT     33
 #define PIN_ENT_SW     25
-#define PIN_ENF_CLK    34   // Fan encoder (input-only pins, ok with module pull-ups)
+#define PIN_ENF_CLK    34
 #define PIN_ENF_DT     35
 #define PIN_ENF_SW     36
-// ON/OFF inputs
-#define PIN_TOUCH      39   // TTP223 OUT (active HIGH)
-#define PIN_REED       14   // magnetic switch -> GND (INPUT_PULLUP)
-// Outputs
-#define PIN_HEATER     26   // NPN base (1k) -> MOC3021 -> BT136 ; 10k pulldown on the base
-#define PIN_FAN        27   // 12V DC motor: MOSFET gate (PWM)
-#define PIN_BUZZER     13   // active buzzer (optional)
+#define PIN_TOUCH      39
+#define PIN_REED       14
+#define PIN_HEATER     26
+#define PIN_FAN        27
+#define PIN_BUZZER     13
 
 // =====================================================================
 //  CONFIG
 // =====================================================================
-#define TFT_TAB          INITR_BLACKTAB   // if the image is shifted try INITR_GREENTAB / INITR_REDTAB
-#define TFT_INVERT       false            // set true if colors look inverted
+#define TFT_TAB          INITR_BLACKTAB
+#define TFT_INVERT       false
 #define TFT_SPI_HZ       27000000UL
+#define TFT_ROTATION     1      // landscape. If the picture is upside down use 3
 
-// For BT136+MOC3021 (random-phase triac) this MUST be 0 (burst-fire)
-#define HEATER_DRIVE_PWM 0      // 1 = fast PWM (DC SSR/MOSFET)
-                                // 0 = burst-fire window (AC zero-cross SSR / triac)
+// 0 = robot eyes only in SLEEP (default). 1 = eyes also while the gun is cooling down
+#define EYES_DURING_COOL 0
+
+#define HEATER_DRIVE_PWM 0
 #define HEATER_PWM_HZ    490
 #define HEATER_WINDOW_MS 500
 #define FAN_PWM_HZ       25000
-#define FAN_KICK_MS      300    // 100% kick to start a stopped motor at low duty
-#define FAN_KICK_BELOW   70.0f  // kick is applied when the requested fan is below this
-#define REED_AUTO        1      // 1 = gun in holder -> OFF, lifted -> ON ; 0 = toggle on both edges
+#define FAN_KICK_MS      300
+#define FAN_KICK_BELOW   70.0f
+#define REED_AUTO        1
 
-#define ENC_TEMP_INVERT  false  // set true if the rotation direction is reversed
+#define ENC_TEMP_INVERT  false
 #define ENC_FAN_INVERT   false
 
-#define NUM_CH           4      // number of channel presets
-#define AUTO_OFF_DEFAULT_MIN 20 // minutes without input before auto-off (0 = disabled)
-#define AUTO_OFF_WARN_MS 30000  // countdown/beeps during the last N ms
-#define SHORT_PRESS_MS   700    // shorter than this = "short press"
+#define NUM_CH           4
+#define AUTO_OFF_DEFAULT_MIN 20
+#define AUTO_OFF_WARN_MS 30000
+#define SHORT_PRESS_MS   700
 
-#ifndef IDLE_ANIM_MS
-#define IDLE_ANIM_MS 25000UL    // heater ON + this long without input -> idle robot animation
-#endif
-
-// Setpoint / fan
 const int SET_MIN_C = 100, SET_MAX_C = 500, SET_STEP_C = 5;
 const int FAN_MIN_PCT = 10, FAN_MAX_PCT = 100, FAN_STEP_PCT = 5;
-const int FAN_DISPLAY_MIN = 10;          // 10% display -> fanActualMin% actual
+const int FAN_DISPLAY_MIN = 10;
 
-// Default channel presets (first boot; edit them later to your liking)
 const int CH_DEF_SET[NUM_CH] = {180, 250, 320, 380};
 const int CH_DEF_FAN[NUM_CH] = { 40,  50,  60,  70};
 
-// Heating power (heater duty %)
-const float PEAK_MAX_DUTY      = 100.0f; // max in Peak (hard cap, the safety task honors it too)
-const float NORMAL_MAX_DUTY    = 90.0f;  // max in Normal mode
-const float PEAK_ENTER_ERR_C   = 25.0f;  // Peak when (set - temp) is larger than this
-const float PEAK_EXIT_ERR_C    = 3.0f;   // back to Normal below this
-const float PEAK_TAPER_C       = 35.0f;  // Peak power tapers off from 35 C below the setpoint
-const uint32_t PEAK_MAX_RUN_MS = 150000; // max continuous Peak time: 150 s
+const float PEAK_MAX_DUTY      = 100.0f;
+const float NORMAL_MAX_DUTY    = 90.0f;
+const float PEAK_ENTER_ERR_C   = 25.0f;
+const float PEAK_EXIT_ERR_C    = 3.0f;
+const float PEAK_TAPER_C       = 35.0f;
+const uint32_t PEAK_MAX_RUN_MS = 150000;
 
-// Cooling
-const float COOL_DONE_C        = 45.0f;  // go to Sleep when sensor temp is below this
+const float COOL_DONE_C        = 45.0f;
 
-// Safety (independent layer)
-const float SENSOR_CUTOFF_C    = 700.0f; // sensor-domain hard cut (raw+offset)
-const float REAL_CUTOFF_C      = 540.0f; // estimated real temperature hard cut
-const float OVERSHOOT_INHIBIT_C= 30.0f;  // force heater off when this far above the setpoint
-const float OVERSHOOT_FAULT_C  = 80.0f;  // this far above + heater was on => latch FAULT
-const uint32_t TC_READ_MS      = 230;    // MAX6675 conversion ~0.2 s
-const uint32_t TC_FAIL_MS      = 1000;   // no valid reading for this long => FAULT
-const uint32_t CTRL_STALE_MS   = 600;    // control command older than this => heater = 0
+const float SENSOR_CUTOFF_C    = 700.0f;
+const float REAL_CUTOFF_C      = 540.0f;
+const float OVERSHOOT_INHIBIT_C= 30.0f;
+const float OVERSHOOT_FAULT_C  = 80.0f;
+const uint32_t TC_READ_MS      = 230;
+const uint32_t TC_FAIL_MS      = 1000;
+const uint32_t CTRL_STALE_MS   = 600;
 const uint32_t NO_RISE_WIN_MS  = 30000;
 const float    NO_RISE_MIN_C   = 3.0f;
-const float    NO_RISE_BELOW_C = 150.0f; // only at low temperature (catches open/shorted sensor)
-const float    HOT_FAN_ON_C    = 55.0f;  // force fan ON above this, whatever control says
+const float    NO_RISE_BELOW_C = 150.0f;
+const float    HOT_FAN_ON_C    = 55.0f;
 const float    HOT_FAN_OFF_C   = 48.0f;
 
 // =====================================================================
@@ -228,7 +178,6 @@ const int16_t calRealDefault[3][9] = {
   {81, 116, 156, 193, 235, 273, 315, 349, 383},
   {85, 119, 150, 189, 225, 260, 310, 343, 384},
   {85, 127, 160, 190, 229, 261, 300, 333, 367}};
-// runtime table: stored in NVS, editable with the serial 'calrow' command (new heater/fan)
 int16_t calRealTbl[3][9] = {
   {81, 116, 156, 193, 235, 273, 315, 349, 383},
   {85, 119, 150, 189, 225, 260, 310, 343, 384},
@@ -277,8 +226,8 @@ static bool tcRead(float &c) {
   }
   digitalWrite(PIN_TC_CS, HIGH);
   digitalWrite(PIN_TC_SCK, LOW);
-  if ((v & 0x8000) || (v & 0x0004)) return false;   // dummy bit / open thermocouple
-  if ((v >> 3) == 0) return false;                   // floating/shorted SO reads 0: not valid
+  if ((v & 0x8000) || (v & 0x0004)) return false;
+  if ((v >> 3) == 0) return false;
   c = (v >> 3) * 0.25f;
   return true;
 }
@@ -299,7 +248,6 @@ static void safetyTask(void *) {
     uint32_t now = millis();
     esp_task_wdt_reset();
 
-    // ---- sample sensor ----
     if (now - lastRead >= TC_READ_MS) {
       lastRead = now;
       float c;
@@ -321,9 +269,8 @@ static void safetyTask(void *) {
 
     SensorSnap s = getSensor();
 
-    if (g_setpoint != prevSet) { prevSet = g_setpoint; setChgMs = now; }   // remember when the setpoint changed
+    if (g_setpoint != prevSet) { prevSet = g_setpoint; setChgMs = now; }
 
-    // ---- evaluate faults ----
     if (g_fault == F_NONE) {
       if (!s.valid) {
         if (now - startMs > TC_FAIL_MS + 500) safetyLatch(F_SENSOR);
@@ -331,9 +278,8 @@ static void safetyTask(void *) {
         if (s.sensor >= SENSOR_CUTOFF_C) safetyLatch(F_OVER_SENSOR);
         else if (s.real >= REAL_CUTOFF_C) safetyLatch(F_OVER_REAL);
         else if (s.real > g_setpoint + OVERSHOOT_FAULT_C && (now - lastHeaterOnMs) < 3000 &&
-                 (now - setChgMs) > 5000)   // lowering the setpoint must not cause a false FAULT (inhibit still applies)
+                 (now - setChgMs) > 5000)
           safetyLatch(F_OVERSHOOT);
-        // heater on but temperature not rising => loose/shorted sensor
         bool cond = (g_outHeater >= 60.0f) && (g_outFan > 0) && s.sensor < NO_RISE_BELOW_C &&
                     (g_setpoint - s.real) > 30.0f;
         if (cond) {
@@ -349,19 +295,18 @@ static void safetyTask(void *) {
       if (s.valid && s.raw <= COOL_DONE_C) { g_fault = F_NONE; riseActive = false; }
     }
 
-    // ---- compose outputs ----
     float heater = clampf(g_reqHeater, 0, PEAK_MAX_DUTY);
     float fan = clampf(g_reqFan, 0, 100);
-    if (now - g_reqMs > CTRL_STALE_MS) heater = 0;                       // control hang
-    if (g_fault != F_NONE || !s.valid) { heater = 0; fan = 100; }        // fault / sensor loss
-    else if (s.real > g_setpoint + OVERSHOOT_INHIBIT_C) heater = 0;      // overshoot inhibit
+    if (now - g_reqMs > CTRL_STALE_MS) heater = 0;
+    if (g_fault != F_NONE || !s.valid) { heater = 0; fan = 100; }
+    else if (s.real > g_setpoint + OVERSHOOT_INHIBIT_C) heater = 0;
 
-    if (s.valid) {                                                        // hot => fan must run
+    if (s.valid) {
       if (s.raw >= HOT_FAN_ON_C) forceFan = true;
       else if (s.raw <= HOT_FAN_OFF_C) forceFan = false;
     } else forceFan = true;
     if (forceFan && fan < 100) fan = (fan > 0) ? fan : 100;
-    if (heater > 0 && fan < g_fanMinPct) fan = g_fanMinPct;              // never heat without airflow
+    if (heater > 0 && fan < g_fanMinPct) fan = g_fanMinPct;
 
     g_outHeater = heater; g_outFan = fan;
     if (heater > 0) lastHeaterOnMs = now;
@@ -371,7 +316,6 @@ static void safetyTask(void *) {
 #else
     digitalWrite(PIN_HEATER, (now % HEATER_WINDOW_MS) < (uint32_t)(heater * HEATER_WINDOW_MS / 100.0f));
 #endif
-    // motor kick-start: a stopped motor will not start at low duty
     float fanDrive = fan;
     if (fan > 0.5f && prevFanOut < 0.5f && fan < FAN_KICK_BELOW) kickUntil = now + FAN_KICK_MS;
     if (fan > 0.5f && (int32_t)(kickUntil - now) > 0) fanDrive = 100.0f;
@@ -388,16 +332,22 @@ static void safetyTask(void *) {
 Preferences prefs;
 int   setpointC = 200;
 int   fanCmdPct = 50;
-float Kp = 2.0f, Ki = 0.12f, Kd = 6.0f;     // heater duty % per deg C  (tune on your hardware)
+float Kp = 2.0f, Ki = 0.12f, Kd = 6.0f;
 bool  settingsDirty = false;
 uint32_t settingsDirtyMs = 0;
 
-// ---- channel presets + extras ----
-int      chSet[NUM_CH], chFan[NUM_CH];      // Temp / Fan of every channel
-int      curCh = 0;                          // current channel (0..NUM_CH-1)
-int      autoOffMin = AUTO_OFF_DEFAULT_MIN;  // 0 = disabled
+int      chSet[NUM_CH], chFan[NUM_CH];
+int      curCh = 0;
+int      autoOffMin = AUTO_OFF_DEFAULT_MIN;
 bool     buzzMute = false;
-uint32_t runMin = 0, runAccMs = 0;           // total heater run time in minutes
+uint32_t runMin = 0, runAccMs = 0;
+
+// color palette for eyes / effects (editable in Settings)
+#define PAL_N 8
+static const uint16_t PAL[PAL_N] = {0xFFFF, 0x7EFF, 0x5FF1, 0xFF08, 0xFC63, 0xFBD7, 0xABDF, 0xFA28};
+static const char *PAL_NAME[PAL_N] = {"White", "Ice", "Green", "Yellow", "Orange", "Pink", "Purple", "Red"};
+int eyeColIdx = 0;   // default: white eyes
+int fxColIdx  = 0;   // default: white mouth / nose / Zzz / marks
 
 static void markDirty(uint32_t now) { settingsDirty = true; settingsDirtyMs = now; }
 static void saveSettings() {
@@ -415,6 +365,8 @@ static void saveSettings() {
   prefs.putInt("aoff", autoOffMin);
   prefs.putBool("mute", buzzMute);
   prefs.putUInt("runm", runMin);
+  prefs.putInt("eyec", eyeColIdx);
+  prefs.putInt("fxc", fxColIdx);
   settingsDirty = false;
 }
 static void loadSettings() {
@@ -433,27 +385,27 @@ static void loadSettings() {
     if (ok) memcpy(calRealTbl, tmp, sizeof(tmp));
   }
 
-  // ---- channels ----
   char k[8];
   for (int i = 0; i < NUM_CH; i++) {
     snprintf(k, sizeof k, "c%dt", i); chSet[i] = clampi(prefs.getInt(k, CH_DEF_SET[i]), SET_MIN_C, SET_MAX_C);
     snprintf(k, sizeof k, "c%df", i); chFan[i] = clampi(prefs.getInt(k, CH_DEF_FAN[i]), FAN_MIN_PCT, FAN_MAX_PCT);
   }
-  if (!prefs.isKey("ch")) {              // upgrade from old firmware: previous setting goes to CH1
+  if (!prefs.isKey("ch")) {
     chSet[0] = setpointC; chFan[0] = fanCmdPct; curCh = 0;
   } else curCh = clampi(prefs.getInt("ch", 0), 0, NUM_CH - 1);
   setpointC = chSet[curCh]; fanCmdPct = chFan[curCh];
   autoOffMin = clampi(prefs.getInt("aoff", AUTO_OFF_DEFAULT_MIN), 0, 120);
   buzzMute = prefs.getBool("mute", false);
   runMin = prefs.getUInt("runm", 0);
+  eyeColIdx = clampi(prefs.getInt("eyec", 0), 0, PAL_N - 1);
+  fxColIdx  = clampi(prefs.getInt("fxc", 0), 0, PAL_N - 1);
   g_setpoint = setpointC;
 }
 
-// store the live Temp/Fan values into the current channel (auto-save when an encoder turns)
 static void syncChannel() { chSet[curCh] = setpointC; chFan[curCh] = fanCmdPct; }
 
 // =====================================================================
-//  Rotary encoders (KY-040)  - interrupt, full-step state table
+//  Rotary encoders (KY-040)
 // =====================================================================
 #define DIR_CW  0x10
 #define DIR_CCW 0x20
@@ -472,12 +424,11 @@ struct Encoder {
   bool invert;
   volatile uint8_t state;
   volatile int32_t delta;
-  // switch
   bool swStable, swLast;
   uint32_t swChangeMs, swPressMs;
   bool swPressedEvent;
   uint32_t lastDetentMs;
-  bool swShortEvent;                 // true when a short press is released
+  bool swShortEvent;
 };
 static Encoder encT = {PIN_ENT_CLK, PIN_ENT_DT, PIN_ENT_SW, ENC_TEMP_INVERT, 0, 0, false, false, 0, 0, false, 0, false};
 static Encoder encF = {PIN_ENF_CLK, PIN_ENF_DT, PIN_ENF_SW, ENC_FAN_INVERT, 0, 0, false, false, 0, 0, false, 0, false};
@@ -501,7 +452,6 @@ static int32_t encTake(Encoder &e) {
   portEXIT_CRITICAL(&g_mux);
   return e.invert ? -d : d;
 }
-// step multiplier grows with rotation speed (acceleration)
 static int encSteps(Encoder &e, int32_t d, uint32_t now, int maxMul) {
   if (d == 0) return 0;
   uint32_t gap = now - e.lastDetentMs;
@@ -517,7 +467,7 @@ static void encPollSwitch(Encoder &e, uint32_t now) {
   if ((now - e.swChangeMs) > 30 && pressed != e.swStable) {
     e.swStable = pressed;
     if (pressed) { e.swPressMs = now; e.swPressedEvent = true; }
-    else if (now - e.swPressMs < SHORT_PRESS_MS) e.swShortEvent = true;   // short press completed
+    else if (now - e.swPressMs < SHORT_PRESS_MS) e.swShortEvent = true;
   }
 }
 
@@ -527,7 +477,7 @@ static void encPollSwitch(Encoder &e, uint32_t now) {
 static bool touchLast = false, touchStable = false, reedLast = false, reedStable = false;
 static uint32_t touchChg = 0, reedChg = 0, lastToggleMs = 0;
 static bool toggleReq = false;
-static int8_t reedReq = 0;            // +1 = ON request, -1 = OFF request
+static int8_t reedReq = 0;
 static uint32_t lastReedMs = 0;
 
 static void pollOnOff(uint32_t now) {
@@ -542,7 +492,6 @@ static void pollOnOff(uint32_t now) {
   if (now - reedChg > 60 && r != reedStable) {
     reedStable = r;
 #if REED_AUTO
-    // magnet near (gun in holder) => OFF ; gun lifted => ON
     if (now - lastReedMs > 300) { reedReq = r ? -1 : 1; lastReedMs = now; }
 #else
     if (now - lastToggleMs > 600) { toggleReq = true; lastToggleMs = now; }
@@ -562,7 +511,7 @@ static const uint16_t BP_TICK[]    = {25};
 static struct { const uint16_t *p; uint8_t n, i; uint32_t t; } beepS = {nullptr, 0, 0, 0};
 #define BEEP(arr) beepStart(arr, sizeof(arr) / sizeof(arr[0]))
 static void beepStart(const uint16_t *p, uint8_t n) {
-  if (buzzMute && p != BP_FAULT) return;          // FAULT beeps sound even when muted
+  if (buzzMute && p != BP_FAULT) return;
   beepS.p = p; beepS.n = n; beepS.i = 0; beepS.t = millis();
   digitalWrite(PIN_BUZZER, HIGH);
 }
@@ -585,8 +534,8 @@ static bool peakActive = false, peakLocked = false, reachedArmed = true, faultAc
 static uint32_t peakRunMs = 0, coolOkSince = 0, wakeUntil = 0, reachedUntil = 0;
 static uint32_t lastSeq = 0, lastSampleMs = 0, adjustUntil = 0;
 static float lastDuty = 0, holdEst = 30.0f;
-static uint32_t chToastUntil = 0;                 // how long the channel overlay is shown
-static uint8_t  autoWarnSec = 0;                  // >0 while the auto-off countdown runs
+static uint32_t chToastUntil = 0;
+static uint8_t  autoWarnSec = 0;
 static uint32_t lastWarnBeepMs = 0;
 
 struct Pid {
@@ -595,7 +544,7 @@ struct Pid {
   float step(float sp, float meas, float dt, bool integrate, float outMax) {
     float e = sp - meas, d = 0;
     if (!isnan(lastMeas) && dt > 0) {
-      float raw = -(meas - lastMeas) / dt;     // derivative on measurement (no kick)
+      float raw = -(meas - lastMeas) / dt;
       dFilt += 0.3f * (raw - dFilt);
       d = dFilt;
     }
@@ -612,18 +561,16 @@ struct Pid {
 
 static void setCpu(uint32_t mhz) { if (getCpuFrequencyMhz() != mhz) setCpuFrequencyMhz(mhz); }
 
-// backlight
 static uint32_t lastActivityMs = 0;
 static uint8_t blLevel = 255;
 static void setBacklight(uint8_t v) { blLevel = v; PWM_WRITE(PIN_TFT_BL, CH_BL, v); }
 static void activity(uint32_t now) { lastActivityMs = now; }
 
-// channel change: the stored Temp + Fan of that channel are loaded automatically
 static void applyChannel(int c, uint32_t now, bool toast) {
   curCh = clampi(c, 0, NUM_CH - 1);
   setpointC = chSet[curCh]; fanCmdPct = chFan[curCh];
   g_setpoint = setpointC;
-  reachedArmed = true; peakLocked = false;       // READY beep can fire again for the new target
+  reachedArmed = true; peakLocked = false;
   markDirty(now); adjustUntil = now + 1300; activity(now);
   if (toast) { chToastUntil = now + 1500; BEEP(BP_TICK); }
 }
@@ -633,14 +580,14 @@ static void startHeating(uint32_t now) {
   pid.reset(); peakActive = false; peakLocked = false; peakRunMs = 0;
   reachedArmed = true; lastDuty = 0;
   wakeUntil = now + 1200; reachedUntil = 0;
-  lastSampleMs = 0;                       // dt must not use the previous session's time
+  lastSampleMs = 0;
   setCpu(240); activity(now);
   BEEP(BP_ON);
 }
 static void startCooling(uint32_t now) {
   mode = M_COOL; coolOkSince = 0; lastDuty = 0; peakActive = false;
   activity(now);
-  prefs.putUInt("runm", runMin);          // save usage time
+  prefs.putUInt("runm", runMin);
   BEEP(BP_OFF);
 }
 
@@ -654,7 +601,7 @@ static void controlUpdate(uint32_t now) {
     toggleReq = false; reedReq = 0;
   }
 
-  if (fault && mode != M_FAULT) {            // the safety task latched a fault
+  if (fault && mode != M_FAULT) {
     mode = M_FAULT; faultAck = false; peakActive = false; lastDuty = 0;
     setCpu(240); activity(now); BEEP(BP_FAULT);
   }
@@ -665,13 +612,12 @@ static void controlUpdate(uint32_t now) {
     activity(now);
     if (mode == M_FAULT) { faultAck = true; BEEP(BP_DENIED); }
     else if (bootDecided) {
-      const bool wantOn = tq ? (mode != M_HEAT) : (rq > 0);   // touch/serial = toggle, reed = absolute state
-      if (wantOn && mode != M_HEAT) startHeating(now);        // ON from SLEEP or COOL
+      const bool wantOn = tq ? (mode != M_HEAT) : (rq > 0);
+      if (wantOn && mode != M_HEAT) startHeating(now);
       else if (!wantOn && mode == M_HEAT) startCooling(now);
     }
   }
 
-  // ---- auto-off (no input for a while) ----
   autoWarnSec = 0;
   if (mode == M_HEAT && autoOffMin > 0) {
     uint32_t lim = (uint32_t)autoOffMin * 60000UL, idle = now - lastActivityMs;
@@ -706,20 +652,18 @@ static void controlUpdate(uint32_t now) {
         lastSeq = s.seq; lastSampleMs = s.ms;
         float err = setpointC - s.real;
 
-        // ---- Peak / Normal selection (hysteresis + time budget) ----
         if (!peakActive && !peakLocked && err > PEAK_ENTER_ERR_C) peakActive = true;
         if (peakActive) {
           peakRunMs += (uint32_t)(dt * 1000);
           if (peakRunMs > PEAK_MAX_RUN_MS) { peakActive = false; peakLocked = true; }
         }
         if (err <= PEAK_EXIT_ERR_C) {
-          if (peakActive) {                       // Peak ends: seed the integral from the hold duty (bumpless)
+          if (peakActive) {
             pid.integ = clampf(holdEst - Kp * err, 0, NORMAL_MAX_DUTY);
           }
           peakActive = false; peakLocked = false; peakRunMs = 0;
         }
 
-        // ---- duty ----
         if (peakActive) {
           float pd = pid.step(setpointC, s.real, dt, false, PEAK_MAX_DUTY);
           float taper = PEAK_MAX_DUTY * clampf(err / PEAK_TAPER_C, 0, 1);
@@ -730,7 +674,6 @@ static void controlUpdate(uint32_t now) {
         }
         if (err < -2.0f) lastDuty = 0;
 
-        // ---- setpoint reached notification ----
         if (reachedArmed && err <= 2.0f) {
           reachedArmed = false; reachedUntil = now + 2500; BEEP(BP_REACHED);
         } else if (!reachedArmed && err > 15.0f) reachedArmed = true;
@@ -742,7 +685,6 @@ static void controlUpdate(uint32_t now) {
   g_reqHeater = reqH; g_reqFan = reqF; g_reqMs = now;
 }
 
-// count total heater-on time (maintenance counter)
 static void runtimeTick(uint32_t now) {
   static uint32_t last = 0;
   if (mode == M_HEAT && g_outHeater > 0) { if (last) runAccMs += now - last; last = now; }
@@ -754,99 +696,259 @@ static void runtimeTick(uint32_t now) {
 }
 
 // =====================================================================
-//  EYES + UI   (128x160 canvas, flicker-free)
+//  DISPLAY  (160x128 landscape canvas, flicker-free)
 // =====================================================================
-#define SCR_W 128
-#define SCR_H 160
-#define FACE_Y0 15
-#define FACE_Y1 93
-#define FACE_CY 51
+#define SCR_W 160
+#define SCR_H 128
 
 Adafruit_ST7735 tft(PIN_TFT_CS, PIN_TFT_DC, PIN_TFT_RST);
 GFXcanvas16 *cv = nullptr;
 static const uint16_t WHITE = 0xFFFF;
+static uint16_t eyeC = 0xFFFF, fxC = 0xFFFF;   // current eye / effect colors
 
+// ---------------------------------------------------------------------
+//  Text helpers
+// ---------------------------------------------------------------------
+static void textAt(const char *s, int x, int y, uint16_t col, uint8_t size = 1) {
+  cv->setFont(NULL); cv->setTextSize(size); cv->setTextColor(col); cv->setCursor(x, y); cv->print(s);
+}
+static void textCenter(const char *s, int cx, int y, uint16_t col, uint8_t size = 1) {
+  int16_t x1, y1; uint16_t w, h;
+  cv->setFont(NULL); cv->setTextSize(size);
+  cv->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  cv->setTextColor(col); cv->setCursor(cx - w / 2 - x1, y); cv->print(s);
+}
+
+static uint16_t chColor(int i) {
+  switch (i) {
+    case 0:  return rgb565(80, 200, 255);
+    case 1:  return rgb565(110, 230, 120);
+    case 2:  return rgb565(255, 200, 60);
+    default: return rgb565(255, 110, 90);
+  }
+}
+
+// ---------------------------------------------------------------------
+//  NORMAL UI (used whenever the machine is not sleeping)
+// ---------------------------------------------------------------------
+static void drawBar(int x, int y, int w, int h, float frac, uint16_t fill, uint16_t track) {
+  cv->fillRoundRect(x, y, w, h, h / 2, track);
+  int f = (int)(w * clampf(frac, 0, 1));
+  if (f >= h) cv->fillRoundRect(x, y, f, h, h / 2, fill);
+  else if (f > 1) cv->fillRoundRect(x, y, h, h, h / 2, fill);
+}
+
+// big value: 3 digits of size-3 font + small unit (bold look by double printing)
+static void bigValue(int cx, int ytop, const char *num, const char *unit, bool deg, uint16_t col) {
+  int tw = (int)strlen(num) * 18, uw = (int)strlen(unit) * 12, ex = deg ? 5 : 0;
+  int x = cx - (tw + 2 + ex + uw) / 2;
+  cv->setFont(NULL); cv->setTextColor(col);
+  cv->setTextSize(3);
+  cv->setCursor(x, ytop);     cv->print(num);
+  cv->setCursor(x + 1, ytop); cv->print(num);
+  int ux = x + tw + 2;
+  cv->setTextSize(2);
+  if (deg) { cv->drawCircle(ux + 2, ytop + 3, 2, col); ux += 5; }
+  int uy = deg ? ytop : ytop + 8;
+  cv->setCursor(ux, uy);     cv->print(unit);
+  cv->setCursor(ux + 1, uy); cv->print(unit);
+}
+
+static void drawFanBig(int cx, int cy, int r, bool spin, uint32_t now, uint16_t col) {
+  float a = spin ? now * 0.012f : 0.0f;
+  for (int i = 0; i < 3; i++) {
+    float t = a + i * 2.0944f;
+    int bx = cx + (int)(r * 0.55f * cosf(t)), by = cy + (int)(r * 0.55f * sinf(t));
+    cv->fillCircle(bx, by, (int)(r * 0.42f), col);
+    int tx = cx + (int)(r * 0.95f * cosf(t + 0.35f)), ty = cy + (int)(r * 0.95f * sinf(t + 0.35f));
+    cv->fillCircle(tx, ty, (int)(r * 0.22f), col);
+  }
+}
+
+static void drawThermo(int cx, float frac) {
+  uint16_t line = rgb565(225, 232, 255), red = rgb565(255, 60, 70);
+  cv->fillRoundRect(cx - 5, 5, 10, 29, 5, line);
+  cv->fillRoundRect(cx - 3, 7, 6, 25, 3, rgb565(9, 15, 34));
+  int fh = 4 + (int)(21 * clampf(frac, 0, 1));
+  cv->fillRoundRect(cx - 2, 31 - fh + 2, 4, fh, 2, red);
+  cv->fillCircle(cx, 36, 7, line);
+  cv->fillCircle(cx, 36, 5, red);
+  for (int i = 0; i < 4; i++) cv->drawFastHLine(cx + 9, 9 + i * 5, (i & 1) ? 3 : 5, red);
+}
+
+static void drawWaves(int x, int y, uint16_t col, bool anim, uint32_t now) {
+  float ph = anim ? now * 0.008f : 0.0f;
+  for (int i = 0; i < 3; i++) {
+    int px = 0, py = 0;
+    for (int yy = 0; yy <= 18; yy += 2) {
+      int xx = x + 3 + i * 7 + (int)(2.6f * sinf(yy * 0.55f + ph + i * 0.8f));
+      if (yy) { cv->drawLine(px, py, xx, y + yy, col); cv->drawLine(px + 1, py, xx + 1, y + yy, col); }
+      px = xx; py = y + yy;
+    }
+  }
+}
+
+static void drawStatus(const char *txt, uint16_t col, bool anim, uint32_t now) {
+  int16_t x1, y1; uint16_t tw, th;
+  cv->setFont(&FreeSansBold9pt7b);
+  cv->getTextBounds(txt, 0, 0, &x1, &y1, &tw, &th);
+  bool icon = tw < 118;
+  int x = (SCR_W - (int)tw - (icon ? 30 : 0)) / 2;
+  if (icon) { cv->setFont(NULL); drawWaves(x, 101, col, anim, now); cv->setFont(&FreeSansBold9pt7b); x += 30; }
+  cv->setTextColor(col); cv->setCursor(x - x1, 118); cv->print(txt);
+  cv->setFont(NULL);
+}
+
+static void drawMainUI(const SensorSnap &s, uint32_t now) {
+  char b[24];
+  uint16_t panel = rgb565(9, 15, 34), edge = rgb565(22, 40, 85);
+  cv->fillScreen(rgb565(2, 5, 12));
+  cv->fillRoundRect(2, 2, 76, 91, 6, panel);   cv->drawRoundRect(2, 2, 76, 91, 6, edge);
+  cv->fillRoundRect(82, 2, 76, 91, 6, panel);  cv->drawRoundRect(82, 2, 76, 91, 6, edge);
+  cv->drawFastVLine(79, 12, 72, rgb565(14, 55, 105));
+  cv->drawFastVLine(80, 6, 83, rgb565(40, 150, 235));
+  cv->drawFastVLine(81, 12, 72, rgb565(14, 55, 105));
+  cv->drawFastHLine(6, 96, 148, rgb565(40, 110, 200));
+
+  // ---- left: fan ----
+  bool adjusting = now < adjustUntil;
+  cv->fillRoundRect(27, 6, 26, 26, 6, rgb565(35, 120, 255));
+  drawFanBig(40, 19, 10, g_outFan > 1, now, WHITE);
+  snprintf(b, sizeof b, "%d", fanCmdPct);
+  bigValue(40, 40, b, "%", false, WHITE);
+  drawBar(8, 76, 64, 10, fanCmdPct / 100.0f, rgb565(50, 150, 255), rgb565(20, 45, 120));
+
+  // ---- right: temperature ----
+  int live = s.valid ? (int)lroundf(s.real) : 0;
+  float tf = s.valid ? clampf((s.real - 20.0f) / (float)(SET_MAX_C - 20), 0, 1) : 0;
+  drawThermo(120, tf);
+  snprintf(b, sizeof b, "CH%d", curCh + 1);
+  cv->fillRoundRect(134, 5, 22, 11, 3, chColor(curCh));
+  textCenter(b, 145, 7, 0x0000);
+  if (adjusting || !s.valid) snprintf(b, sizeof b, "%d", setpointC);
+  else snprintf(b, sizeof b, "%d", live);
+  bigValue(120, 40, b, "C", true, s.valid ? WHITE : rgb565(255, 70, 70));
+  if (s.valid) {
+    if (adjusting) snprintf(b, sizeof b, "NOW %dC", live); else snprintf(b, sizeof b, "SET %dC", setpointC);
+    textCenter(b, 120, 66, rgb565(150, 165, 200));
+  }
+  float frac = (s.valid && setpointC > 0) ? clampf(s.real / (float)setpointC, 0, 1) : 0;
+  drawBar(86, 76, 68, 10, frac, rgb565(255, 55, 50), rgb565(75, 35, 130));
+
+  // ---- bottom: status ----
+  const char *txt = ""; uint16_t col = rgb565(40, 230, 70); bool anim = false;
+  static char stBuf[20];
+  if (mode == M_FAULT) { txt = faultName(g_fault); col = rgb565(255, 70, 70); anim = true; }
+  else if (autoWarnSec) {
+    snprintf(stBuf, sizeof stBuf, "Auto-off in %ds", autoWarnSec); txt = stBuf;
+    col = ((now / 500) & 1) ? rgb565(255, 200, 60) : WHITE;
+  }
+  else if (now < chToastUntil) { snprintf(stBuf, sizeof stBuf, "Channel %d", curCh + 1); txt = stBuf; col = chColor(curCh); }
+  else if (mode == M_COOL) { txt = "Cooling"; col = rgb565(90, 180, 255); }
+  else if (mode == M_SLEEP) { txt = "Standby"; col = rgb565(170, 150, 255); }
+  else if (!s.valid) { txt = "Sensor Error"; col = rgb565(255, 70, 70); }
+  else if (now < wakeUntil) { txt = "Starting..."; col = WHITE; anim = true; }
+  else if (now < reachedUntil || fabsf(setpointC - s.real) <= 5.0f) { txt = "Hot Air Ready"; col = rgb565(40, 230, 70); anim = true; }
+  else if (peakActive) { txt = "Peak Power"; col = rgb565(255, 130, 30); anim = true; }
+  else { txt = "Heating..."; col = rgb565(255, 160, 40); anim = true; }
+  drawStatus(txt, col, anim, now);
+}
+
+// ---------------------------------------------------------------------
+//  SETTINGS MENU
+// ---------------------------------------------------------------------
+static bool calUi = false;
+static int  calSel = 0;     // 0 Offset,1 Fan min,2 Airflow,3 Auto-off,4 Buzzer,5 Eye color,6 FX color
+#define CAL_ITEMS 7
+
+static void drawSettings(const SensorSnap &s) {
+  cv->fillScreen(0x0000);
+  textCenter("SETTINGS", 80, 2, rgb565(255, 210, 60));
+  cv->drawFastHLine(0, 12, SCR_W, 0x39E7);
+  char l[CAL_ITEMS][26];
+  snprintf(l[0], 26, "Offset     %+d C", (int)g_offset);
+  snprintf(l[1], 26, "Fan min    %d %%", (int)g_fanMinPct);
+  snprintf(l[2], 26, "Airflow cal  %s", g_calOn ? "ON" : "OFF");
+  if (autoOffMin) snprintf(l[3], 26, "Auto-off   %d min", autoOffMin);
+  else snprintf(l[3], 26, "Auto-off   OFF");
+  snprintf(l[4], 26, "Buzzer     %s", buzzMute ? "MUTE" : "ON");
+  snprintf(l[5], 26, "Eye color  %s", PAL_NAME[eyeColIdx]);
+  snprintf(l[6], 26, "FX color   %s", PAL_NAME[fxColIdx]);
+  for (int i = 0; i < CAL_ITEMS; i++) {
+    int y = 17 + i * 12;
+    if (i == calSel) cv->fillRect(0, y - 2, SCR_W, 12, rgb565(40, 50, 90));
+    textAt(l[i], 6, y, i == calSel ? WHITE : rgb565(170, 175, 200));
+    if (i == 5) cv->fillRoundRect(142, y - 1, 14, 9, 2, PAL[eyeColIdx]);
+    if (i == 6) cv->fillRoundRect(142, y - 1, 14, 9, 2, PAL[fxColIdx]);
+  }
+  textCenter("FAN btn: next   TEMP btn: save", 80, 104, rgb565(120, 125, 150));
+  char r[32];
+  snprintf(r, sizeof r, "Raw %.1fC   Use %lu.%luh", isnan(s.raw) ? 0.0f : s.raw,
+           (unsigned long)(runMin / 60), (unsigned long)((runMin % 60) / 6));
+  textCenter(r, 80, 116, rgb565(120, 200, 255));
+}
+
+// ---------------------------------------------------------------------
+//  SLEEP SCREEN: black background + robot eyes (only used in SLEEP)
+// ---------------------------------------------------------------------
 enum Mood : uint8_t {
-  // machine-state moods (always have priority)
-  MOOD_SLEEP, MOOD_WAKE, MOOD_NORMAL, MOOD_PEAK, MOOD_REACHED, MOOD_COOL, MOOD_FAULT,
-  // expression moods
-  MOOD_HAPPY, MOOD_CURIOUS, MOOD_SURPRISE, MOOD_THINK, MOOD_RELAX, MOOD_SLEEPY,
-  MOOD_DEEP, MOOD_DREAM, MOOD_SCAN, MOOD_CUTE, MOOD_PROC, MOOD_UP, MOOD_DOWN,
-  MOOD_FANX, MOOD_YAWN, MOOD_LOOK,
+  MOOD_SLEEP, MOOD_SLEEPY, MOOD_DEEP, MOOD_DREAM, MOOD_YAWN,
+  MOOD_OPEN, MOOD_CURIOUS, MOOD_SURPRISE, MOOD_HAPPY, MOOD_CUTE,
+  MOOD_LOOK, MOOD_THINK, MOOD_RELAX, MOOD_SNIFF,
   MOOD_COUNT };
 
-// asym: -1..1, height difference between the left and right eye (Curious/Thinking)
+// asym: -1..1, height difference between the left and right eye
 struct EyeP { float w, h, r, lidFlat, lidSlope, lidBot, happy, asym; };
-struct MoodDef { EyeP e; float bg[2][3]; };
 
 // order must match enum Mood
-static const MoodDef MD[MOOD_COUNT] = {
-  /* SLEEP    */ {{36,  5, 2.5f, 0,    0,     0, 0,    0},    {{8, 10, 36},   {34, 24, 80}}},
-  /* WAKE     */ {{40, 52, 15,   0,    0,     0, 0,    0},    {{0, 120, 190}, {40, 210, 200}}},
-  /* NORMAL   */ {{36, 42, 13,   0,    0,     0, 0,    0},    {{0, 90, 150},  {0, 175, 165}}},
-  /* PEAK     */ {{38, 42, 12,   0.07f,0.26f, 0, 0,    0},    {{170, 30, 0},  {255, 150, 10}}},
-  /* REACHED  */ {{38, 38, 12,   0,    0,     0, 0.95f,0},    {{20, 150, 90}, {130, 225, 120}}},
-  /* COOL     */ {{36, 38, 12,   0.30f,-0.10f,0, 0,    0},    {{10, 60, 170}, {90, 175, 235}}},
-  /* FAULT    */ {{40, 40, 6,    0,    0,     0, 0,    0},    {{110, 0, 0},   {215, 25, 25}}},
-  /* HAPPY    */ {{38, 36, 13,   0,    0,     0, 0.85f,0},    {{200, 110, 20},{255, 205, 90}}},
-  /* CURIOUS  */ {{38, 46, 14,   0,    0,     0, 0,    0.8f}, {{60, 40, 150}, {130, 110, 230}}},
-  /* SURPRISE */ {{32, 58, 16,   0,    0,     0, 0,    0},    {{190, 130, 0}, {255, 225, 70}}},
-  /* THINK    */ {{36, 34, 12,   0.20f,0.20f, 0, 0,   -0.6f}, {{30, 50, 90},  {80, 120, 170}}},
-  /* RELAX    */ {{38, 30, 13,   0.10f,0,     0, 0.55f,0},    {{20, 110, 100},{120, 205, 170}}},
-  /* SLEEPY   */ {{36, 30, 10,   0.45f,0,     0, 0,    0},    {{12, 16, 50},  {42, 40, 98}}},
-  /* DEEP     */ {{36,  3, 1.5f, 0,    0,     0, 0,    0},    {{4, 6, 24},    {22, 14, 54}}},
-  /* DREAM    */ {{36,  6, 3,    0,    0,     0, 0,    0},    {{25, 12, 70},  {90, 45, 145}}},
-  /* SCAN     */ {{44, 24, 8,    0,    0,     0, 0,    0},    {{0, 40, 30},   {0, 150, 90}}},
-  /* CUTE     */ {{38, 40, 14,   0,    0,     0, 0.90f,0},    {{200, 50, 110},{255, 150, 185}}},
-  /* PROC     */ {{34, 32, 10,   0.12f,0,     0, 0,    0},    {{30, 40, 75},  {65, 95, 155}}},
-  /* UP       */ {{38, 40, 12,   0.10f,0.22f, 0, 0,    0},    {{140, 40, 0},  {240, 115, 20}}},
-  /* DOWN     */ {{38, 38, 12,   0.15f,-0.10f,0, 0,    0},    {{0, 50, 140},  {40, 150, 230}}},
-  /* FANX     */ {{36, 34, 12,   0.18f,0,     0, 0,    0},    {{0, 80, 120},  {60, 190, 220}}},
-  /* YAWN     */ {{36,  5, 2.5f, 0,    0,     0, 0,    0},    {{15, 18, 55},  {58, 46, 108}}},
-  /* LOOK     */ {{38, 44, 13,   0,    0,     0, 0,    0},    {{0, 100, 160}, {0, 185, 175}}}
+static const EyeP MD[MOOD_COUNT] = {
+  /* SLEEP    */ {40,  5, 2.5f, 0,    0,     0, 0,    0},
+  /* SLEEPY   */ {40, 30, 11,   0.45f,0,     0, 0,    0},
+  /* DEEP     */ {40,  3, 1.5f, 0,    0,     0, 0,    0},
+  /* DREAM    */ {40,  6, 3,    0,    0,     0, 0,    0},
+  /* YAWN     */ {40,  5, 2.5f, 0,    0,     0, 0,    0},
+  /* OPEN     */ {40, 46, 14,   0,    0,     0, 0,    0},
+  /* CURIOUS  */ {40, 50, 15,   0,    0,     0, 0,    0.8f},
+  /* SURPRISE */ {34, 62, 17,   0,    0,     0, 0,    0},
+  /* HAPPY    */ {40, 38, 14,   0,    0,     0, 0.85f,0},
+  /* CUTE     */ {40, 42, 15,   0,    0,     0, 0.90f,0},
+  /* LOOK     */ {40, 48, 14,   0,    0,     0, 0,    0},
+  /* THINK    */ {40, 36, 13,   0.20f,0.20f, 0, 0,   -0.6f},
+  /* RELAX    */ {40, 30, 14,   0.10f,0,     0, 0.55f,0},
+  /* SNIFF    */ {40, 44, 14,   0,    0,     0, 0,    0}
 };
 
 struct Eyes {
-  EyeP cur{36, 42, 13, 0, 0, 0, 0, 0}, tgt{36, 42, 13, 0, 0, 0, 0, 0};
+  EyeP cur{40, 5, 2.5f, 0, 0, 0, 0, 0}, tgt{40, 5, 2.5f, 0, 0, 0, 0, 0};
   float lookX = 0, lookY = 0, tLookX = 0, tLookY = 0, blink = 0, bob = 0;
   uint32_t nextBlink = 1500, blinkEnd = 0, nextLook = 800, nextDouble = 0;
   bool blinking = false;
   Mood mood = MOOD_SLEEP;
-  float bg[2][3] = {{10, 14, 40}, {30, 24, 70}};
 } eyes;
-
-// reaction to user setting changes: 1 = Temp up, 2 = Temp down, 3 = Fan
-static uint8_t  reactKind = 0;
-static uint32_t lastReactMs = 0;
 
 static inline void approach(float &c, float t, float k) { c += (t - c) * k; }
 
-static void eyesUpdate(float dt, uint32_t now, Mood m, bool lookDown, bool limited) {
+static void eyesUpdate(float dt, uint32_t now, Mood m) {
   eyes.mood = m;
-  const MoodDef &d = MD[m];
-  eyes.tgt = d.e;
+  eyes.tgt = MD[m];
 
-  // sleep moods close slowly, surprise opens fast
   float tau = 0.085f;
   if (m == MOOD_SLEEP || m == MOOD_DEEP || m == MOOD_DREAM || m == MOOD_YAWN) tau = 0.22f;
   else if (m == MOOD_SLEEPY) tau = 0.20f;
   else if (m == MOOD_SURPRISE) tau = 0.05f;
-  float k = 1.0f - expf(-dt / tau);          // exponential easing (frame-rate independent)
-  float kb = 1.0f - expf(-dt / 0.35f);
+  float k = 1.0f - expf(-dt / tau);
   approach(eyes.cur.w, eyes.tgt.w, k);   approach(eyes.cur.h, eyes.tgt.h, k);
   approach(eyes.cur.r, eyes.tgt.r, k);   approach(eyes.cur.lidFlat, eyes.tgt.lidFlat, k);
   approach(eyes.cur.lidSlope, eyes.tgt.lidSlope, k);
   approach(eyes.cur.lidBot, eyes.tgt.lidBot, k);
   approach(eyes.cur.happy, eyes.tgt.happy, k);
   approach(eyes.cur.asym, eyes.tgt.asym, k);
-  for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) approach(eyes.bg[i][j], d.bg[i][j], kb);
 
   // ---- looking around ----
-  bool still = (m == MOOD_SLEEP || m == MOOD_DEEP || m == MOOD_FAULT || m == MOOD_YAWN);
+  bool still = (m == MOOD_SLEEP || m == MOOD_DEEP || m == MOOD_YAWN);
   float klTau = 0.07f;
   if (still) { eyes.tLookX = 0; eyes.tLookY = 0; }
-  else if (m == MOOD_WAKE) { eyes.tLookX = 0; eyes.tLookY = -0.8f; }
-  else if (m == MOOD_DREAM) {                         // eye movement during sleep (REM)
+  else if (m == MOOD_DREAM) {
     klTau = 0.06f;
     if (now >= eyes.nextLook) {
       eyes.tLookX = random(-70, 71) / 100.0f; eyes.tLookY = random(-40, 41) / 100.0f;
@@ -854,20 +956,12 @@ static void eyesUpdate(float dt, uint32_t now, Mood m, bool lookDown, bool limit
     }
   }
   else if (m == MOOD_SLEEPY) { klTau = 0.2f; eyes.tLookX = 0; eyes.tLookY = 0.6f; }
-  else if (m == MOOD_SCAN)  { eyes.tLookX = sinf(now * 0.004f); eyes.tLookY = 0; }
-  else if (m == MOOD_LOOK)  { eyes.tLookX = ((now / 1100) & 1) ? 1.0f : -1.0f; eyes.tLookY = 0; }
-  else if (m == MOOD_PROC)  { eyes.tLookX = ((now / 170) & 1) ? 0.7f : -0.7f; eyes.tLookY = 0.3f; }
-  else if (m == MOOD_FANX)  { eyes.tLookX = sinf(now * 0.02f) * 0.8f; eyes.tLookY = 0.5f; }
-  else if (m == MOOD_THINK) { eyes.tLookX = ((now / 2400) & 1) ? -0.8f : 0.8f; eyes.tLookY = -0.8f; }
-  else if (lookDown) { eyes.tLookX = 0; eyes.tLookY = 1.0f; klTau = 0.06f; }   // look at the numbers below while adjusting
+  else if (m == MOOD_LOOK)   { eyes.tLookX = ((now / 1100) & 1) ? 1.0f : -1.0f; eyes.tLookY = 0; }
+  else if (m == MOOD_THINK)  { eyes.tLookX = ((now / 2400) & 1) ? -0.8f : 0.8f; eyes.tLookY = -0.8f; }
+  else if (m == MOOD_SNIFF)  { eyes.tLookX = 0.25f * sinf(now * 0.012f); eyes.tLookY = 0.3f; }
   else if (now >= eyes.nextLook) {
-    float amp = limited ? 0.45f : 1.0f;                // reduced movement while the user is working
-    float rx = (random(-100, 101)) / 100.0f * amp, ry = (random(-70, 71)) / 100.0f * amp;
-    if (m == MOOD_COOL) { ry = 0.5f; rx *= 0.7f; }
-    if (m == MOOD_PEAK) { ry *= 0.4f; }
-    eyes.tLookX = rx; eyes.tLookY = ry;
-    uint32_t span = (m == MOOD_PEAK) ? 700 : (m == MOOD_COOL ? 2500 : 1700);
-    if (limited) span = span * 3 / 2;
+    eyes.tLookX = random(-100, 101) / 100.0f; eyes.tLookY = random(-70, 71) / 100.0f;
+    uint32_t span = 1700;
     eyes.nextLook = now + span + random(0, span);
   }
   float kl = 1.0f - expf(-dt / klTau);
@@ -882,7 +976,7 @@ static void eyesUpdate(float dt, uint32_t now, Mood m, bool lookDown, bool limit
     if (!eyes.blinking && now >= eyes.nextBlink) {
       eyes.blinking = true; eyes.blinkEnd = now + (slow ? 230 : 110);
       eyes.nextBlink = now + (slow ? 1400 + random(0, 1800) : 2200 + random(0, 3500));
-      if (!slow && random(0, 4) == 0) eyes.nextDouble = now + 260;     // occasional double blink
+      if (!slow && random(0, 4) == 0) eyes.nextDouble = now + 260;
     }
     if (eyes.nextDouble && now >= eyes.nextDouble) { eyes.blinking = true; eyes.blinkEnd = now + 110; eyes.nextDouble = 0; }
     if (eyes.blinking && now >= eyes.blinkEnd) eyes.blinking = false;
@@ -898,22 +992,19 @@ static void eyesUpdate(float dt, uint32_t now, Mood m, bool lookDown, bool limit
     case MOOD_SLEEPY: sp = 0.0022f; amp = 2.4f; break;
     case MOOD_DREAM:  sp = 0.0018f; amp = 1.4f; break;
     case MOOD_YAWN:   sp = 0.0015f; amp = 1.5f; break;
-    case MOOD_PEAK:   sp = 0.012f;  amp = 1.4f; break;
     case MOOD_CUTE:   sp = 0.008f;  amp = 1.6f; break;
-    case MOOD_HAPPY: case MOOD_REACHED: sp = 0.006f; amp = 1.3f; break;
-    case MOOD_PROC:   sp = 0.010f;  amp = 0.8f; break;
-    default: if (limited) amp = 0.6f; break;
+    case MOOD_HAPPY:  sp = 0.006f;  amp = 1.3f; break;
+    default: break;
   }
   eyes.bob = sinf(now * sp * 6.2832f) * amp;
 }
 
 static void fillSpan(float x0, float x1, int y) {
   int a = (int)lroundf(x0), b = (int)lroundf(x1);
-  if (b > a) cv->drawFastHLine(a, y, b - a, WHITE);
+  if (b > a) cv->drawFastHLine(a, y, b - a, eyeC);
 }
 
-// Draw one eye row by row. hm = height multiplier of this eye (used for asym).
-// Gradient background stays intact (only the eye pixels are painted).
+// Draws one eye row by row. hm = height multiplier of this eye (asym).
 static void drawEye(float cx, float cy, float u /* +1 left eye, -1 right eye */, float hm) {
   const EyeP &p = eyes.cur;
   float effH = max(3.0f, p.h * hm * (1.0f - eyes.blink * 0.92f));
@@ -921,10 +1012,8 @@ static void drawEye(float cx, float cy, float u /* +1 left eye, -1 right eye */,
   float top = cy - effH * 0.5f, bottom = top + effH;
   float left = cx - w * 0.5f;
 
-  // eyelid boundary:  ylid(x) = A + B*x
   float B = effH * p.lidSlope * u / (w * 0.5f);
   float A = top + effH * p.lidFlat - B * cx;
-  // happy arc circle
   float R = w * 0.62f;
   float ccy = bottom + R - p.happy * effH * 0.62f;
 
@@ -956,35 +1045,15 @@ static void drawEye(float cx, float cy, float u /* +1 left eye, -1 right eye */,
     }
     fillSpan(x0, x1, y);
   }
-  // glint: brings open, normal eyes to life
+  // small glint on open eyes
   if (p.lidFlat < 0.05f && p.happy < 0.2f && effH > 22 && eyes.blink < 0.3f) {
     int gr = effH > 40 ? 3 : 2;
-    cv->fillCircle((int)(cx + w * 0.16f), (int)(top + effH * 0.30f), gr, rgb565(185, 220, 255));
+    uint16_t gc = (eyeC == WHITE) ? rgb565(170, 205, 255) : WHITE;
+    cv->fillCircle((int)(cx + w * 0.16f), (int)(top + effH * 0.30f), gr, gc);
   }
 }
 
-// X-eyes (fault)
-static void drawXEye(int cx, int cy, int s) {
-  for (int o = -1; o <= 1; o++) {
-    cv->drawLine(cx - s + o, cy - s, cx + s + o, cy + s, WHITE);
-    cv->drawLine(cx - s + o, cy + s, cx + s + o, cy - s, WHITE);
-  }
-}
-
-static void drawBackground() {
-  for (int y = 0; y < SCR_H; y++) cv->drawFastHLine(0, y, SCR_W, 0x0841);
-  float h = FACE_Y1 - FACE_Y0;
-  for (int y = FACE_Y0; y <= FACE_Y1; y++) {
-    float t = (y - FACE_Y0) / h;
-    uint16_t c = rgb565(eyes.bg[0][0] + (eyes.bg[1][0] - eyes.bg[0][0]) * t,
-                        eyes.bg[0][1] + (eyes.bg[1][1] - eyes.bg[0][1]) * t,
-                        eyes.bg[0][2] + (eyes.bg[1][2] - eyes.bg[0][2]) * t);
-    cv->drawFastHLine(0, y, SCR_W, c);
-  }
-  cv->drawFastHLine(0, FACE_Y0 - 1, SCR_W, 0x39E7);
-  cv->drawFastHLine(0, FACE_Y1 + 1, SCR_W, 0x39E7);
-}
-
+// ---- small drawing helpers for mouths / decorations ----
 static void drawFanIcon(int cx, int cy, bool spin, uint32_t now, uint16_t col) {
   float a = spin ? now * 0.012f : 0.0f;
   for (int i = 0; i < 3; i++) {
@@ -995,8 +1064,6 @@ static void drawFanIcon(int cx, int cy, bool spin, uint32_t now, uint16_t col) {
   }
   cv->fillCircle(cx, cy, 1, col);
 }
-
-// ---- small drawing helpers for mouths / decorations ----
 static void smile(int cx, int my, int hw, float depth, uint16_t col) {
   int px = cx - hw, py = my;
   for (int x = -hw; x <= hw; x++) {
@@ -1015,359 +1082,121 @@ static void heart(int x, int y, int r, uint16_t c) {
 static void zzz(uint32_t now, int n, float period) {
   for (int k = 0; k < n; k++) {
     float ph = fmodf(now / 1000.0f + k * (period / 3.0f), period) / period;
-    int x = 86 + k * 10 + (int)(3 * sinf(ph * 9));
-    int y = 76 - (int)(ph * 52);
-    uint16_t c = rgb565(190 - (int)(ph * 80), 190 - (int)(ph * 70), 255);
-    cv->drawChar(x, y, 'Z', c, c, 1 + (k > 1));
+    int x = 112 + k * 10 + (int)(3 * sinf(ph * 9));
+    int y = 90 - (int)(ph * 70);
+    cv->drawChar(x, y, 'Z', fxC, fxC, 1 + (k > 1));
   }
 }
 
 static void drawMouth(Mood m, uint32_t now) {
-  int cx = 64, my = 84;
-  uint16_t col = rgb565(240, 245, 255);
+  int cx = 80, my = 96;
   switch (m) {
-    case MOOD_NORMAL:  smile(cx, my, 9, 3.5f, col); break;
-    case MOOD_REACHED: smile(cx, my, 9, 6.0f, col); break;
-    case MOOD_HAPPY:   smile(cx, my, 9, 5.0f, col); break;
-    case MOOD_RELAX:   smile(cx, my, 8, 2.5f, col); break;
-    case MOOD_LOOK:    smile(cx, my, 7, 2.5f, col); break;
-    case MOOD_DREAM:   smile(cx, my, 5, 2.0f, col); break;
-    case MOOD_DOWN:    smile(cx, my, 6, 2.0f, col); break;
-    case MOOD_WAKE:    cv->drawCircle(cx, my, 3, col); break;
-    case MOOD_PEAK:    cv->drawFastHLine(cx - 7, my, 14, col); cv->drawFastHLine(cx - 7, my + 1, 14, col); break;
-    case MOOD_UP:      cv->drawFastHLine(cx - 6, my, 12, col); cv->drawFastHLine(cx - 6, my + 1, 12, col); break;
-    case MOOD_COOL: {
-      int px = cx - 8, py = my;
-      for (int x = -8; x <= 8; x++) {
-        int y = my + (int)(1.6f * sinf(x * 0.9f + now * 0.004f));
-        if (x > -8) cv->drawLine(px, py, cx + x, y, col);
-        px = cx + x; py = y;
-      }
+    case MOOD_HAPPY:    smile(cx, my, 9, 5.0f, fxC); break;
+    case MOOD_RELAX:    smile(cx, my, 8, 2.5f, fxC); break;
+    case MOOD_SURPRISE: cv->drawCircle(cx, my + 1, 4, fxC); cv->drawCircle(cx, my + 1, 3, fxC); break;
+    case MOOD_CUTE: {                                   // cat-style "w" mouth
+      cv->drawLine(cx - 6, my - 1, cx - 3, my + 2, fxC); cv->drawLine(cx - 3, my + 2, cx, my - 1, fxC);
+      cv->drawLine(cx, my - 1, cx + 3, my + 2, fxC);     cv->drawLine(cx + 3, my + 2, cx + 6, my - 1, fxC);
       break;
     }
-    case MOOD_FAULT:   cv->drawFastHLine(cx - 8, my + 1, 16, col); break;
-    case MOOD_CURIOUS: cv->drawCircle(cx + 7, my, 2, col); break;
-    case MOOD_SURPRISE: cv->drawCircle(cx, my + 1, 4, col); cv->drawCircle(cx, my + 1, 3, col); break;
-    case MOOD_THINK:   cv->drawLine(cx - 5, my + 1, cx + 7, my - 1, col); break;
-    case MOOD_SLEEPY:  cv->drawFastHLine(cx - 4, my + 1, 8, col); break;
-    case MOOD_PROC:    cv->drawFastHLine(cx - 4, my, 8, col); break;
-    case MOOD_SCAN:    for (int i = 0; i < 3; i++) cv->drawFastHLine(cx - 9 + i * 7, my, 4, col); break;
-    case MOOD_CUTE: {                                  // cat-style "w" mouth
-      cv->drawLine(cx - 6, my - 1, cx - 3, my + 2, col); cv->drawLine(cx - 3, my + 2, cx, my - 1, col);
-      cv->drawLine(cx, my - 1, cx + 3, my + 2, col);     cv->drawLine(cx + 3, my + 2, cx + 6, my - 1, col);
-      break;
-    }
-    case MOOD_FANX: { int rr = 2 + (int)((now / 90) % 3); cv->drawCircle(cx, my + 1, rr, col); break; }
     case MOOD_YAWN: {
       float ph = 0.5f + 0.5f * sinf(now * 0.004f);
-      int rr = 2 + (int)(5 * ph);
-      cv->fillCircle(cx, my + 1, rr, col);
-      if (rr > 3) cv->fillCircle(cx, my + 1, rr - 2, rgb565(70, 20, 50));
+      int rr = 2 + (int)(6 * ph);
+      cv->fillCircle(cx, my + 2, rr, fxC);
+      if (rr > 3) cv->fillCircle(cx, my + 2, rr - 2, 0x0000);
       break;
     }
-    default: break;                                    // SLEEP, DEEP: no mouth
+    case MOOD_SNIFF: {                                  // little nose twitching
+      int tw = (int)(1.5f * sinf(now * 0.03f));
+      cv->fillRoundRect(cx - 4 + tw, my - 3, 8, 6, 3, fxC);
+      break;
+    }
+    default: break;                                     // no mouth in normal sleep animations
   }
 }
 
 static void drawDecor(Mood m, uint32_t now) {
-  const uint16_t W = WHITE;
   switch (m) {
     case MOOD_SLEEP:  zzz(now, 3, 2.25f); break;
     case MOOD_DEEP:   zzz(now, 3, 3.2f);  break;
     case MOOD_SLEEPY: zzz(now, 1, 3.0f);  break;
     case MOOD_DREAM: {
       uint16_t c = rgb565(210, 215, 255);
-      cv->fillCircle(84, 70, 1, c); cv->fillCircle(89, 62, 2, c); cv->fillCircle(96, 52, 3, c);
-      cv->drawCircle(106, 34, 13, c);
+      cv->fillCircle(112, 84, 1, c); cv->fillCircle(118, 74, 2, c); cv->fillCircle(125, 62, 3, c);
+      cv->drawCircle(136, 36, 14, c);
       int kind = (now / 1600) % 3;                     // dream content: heart -> star -> fan
-      if (kind == 0) heart(106, 31, 3, rgb565(255, 120, 160));
-      else if (kind == 1) sparkle(106, 34, 5, rgb565(255, 230, 90));
-      else drawFanIcon(106, 34, true, now, rgb565(120, 200, 255));
+      if (kind == 0) heart(136, 33, 3, rgb565(255, 120, 160));
+      else if (kind == 1) sparkle(136, 36, 5, rgb565(255, 230, 90));
+      else drawFanIcon(136, 36, true, now, rgb565(120, 200, 255));
       break;
     }
-    case MOOD_COOL: {
-      int yo = (now / 45) % 36;
-      int x = 104, y = FACE_Y0 + 8 + yo;
-      uint16_t c = rgb565(170, 235, 255);
-      cv->fillCircle(x, y + 3, 3, c);
-      cv->fillTriangle(x, y - 4, x - 3, y + 2, x + 3, y + 2, c);
-      for (int i = 0; i < 2; i++) {                    // snow dots
-        int sx = 12 + i * 100, sy = FACE_Y0 + 6 + ((now / 70 + i * 30) % 60);
-        cv->drawPixel(sx, sy, W); cv->drawPixel(sx + 1, sy, W);
-      }
-      break;
-    }
-    case MOOD_PEAK:
-      for (int i = 0; i < 2; i++) {
-        int fx = i ? 112 : 16, fy = FACE_Y1 - 3;
-        int hgt = 10 + (int)(5 * sinf(now * 0.02f + i * 2)) + random(0, 3);
-        cv->fillTriangle(fx - 6, fy, fx + 6, fy, fx, fy - hgt, rgb565(255, 90, 0));
-        cv->fillTriangle(fx - 3, fy, fx + 3, fy, fx, fy - hgt + 5, rgb565(255, 220, 40));
-      }
-      break;
-    case MOOD_REACHED: case MOOD_HAPPY: {
-      uint16_t pink = rgb565(255, 135, 170);
-      if (m == MOOD_REACHED) {
-        cv->fillRoundRect(14, 72, 15, 7, 3, pink);
-        cv->fillRoundRect(99, 72, 15, 7, 3, pink);
-      }
-      static const int8_t sx[4] = {14, 108, 30, 96}, sy[4] = {24, 26, 40, 38};
+    case MOOD_HAPPY: {
+      static const int8_t sx[4] = {16, 144, 30, 130}, sy[4] = {20, 22, 46, 44};
       for (int i = 0; i < 4; i++) {
         if (((now / 160) + i) % 3 == 0) continue;
-        sparkle(sx[i], FACE_Y0 + sy[i] - 12, 3, W);
+        sparkle(sx[i], sy[i], 3, rgb565(255, 230, 90));
       }
       break;
     }
-    case MOOD_FAULT:
-      cv->fillRoundRect(60, FACE_Y0 + 4, 8, 14, 2, W);       // "!" mark
-      cv->fillRoundRect(60, FACE_Y0 + 21, 8, 6, 2, W);
-      break;
     case MOOD_SURPRISE:
-      cv->fillRoundRect(104, FACE_Y0 + 5, 5, 11, 2, W); cv->fillRoundRect(104, FACE_Y0 + 18, 5, 5, 2, W);
-      cv->drawLine(18, FACE_Y0 + 8, 26, FACE_Y0 + 14, W); cv->drawLine(12, FACE_Y0 + 20, 22, FACE_Y0 + 22, W);
+      cv->fillRoundRect(134, 8, 5, 11, 2, fxC); cv->fillRoundRect(134, 21, 5, 5, 2, fxC);
+      cv->drawLine(16, 10, 24, 16, fxC); cv->drawLine(10, 22, 20, 24, fxC);
       break;
     case MOOD_THINK:
-      for (int i = 0; i < 3; i++) cv->fillCircle(92 + i * 9, FACE_Y0 + 9, ((now / 250) % 3 == (uint32_t)i) ? 3 : 2, W);
+      for (int i = 0; i < 3; i++) cv->fillCircle(112 + i * 9, 12, ((now / 250) % 3 == (uint32_t)i) ? 3 : 2, fxC);
       break;
     case MOOD_CURIOUS:
-      cv->drawChar(108, FACE_Y0 + 4 + (((now / 200) & 1) ? 1 : 0), '?', W, W, 2);
+      cv->drawChar(134, 8 + (((now / 200) & 1) ? 1 : 0), '?', fxC, fxC, 2);
       break;
     case MOOD_RELAX:
-      cv->fillRoundRect(14, 72, 15, 7, 3, rgb565(230, 140, 150));
-      cv->fillRoundRect(99, 72, 15, 7, 3, rgb565(230, 140, 150));
-      if ((now / 700) & 1) sparkle(108, FACE_Y0 + 10, 3, W);
+      if ((now / 700) & 1) sparkle(134, 14, 3, fxC);
       break;
-    case MOOD_SCAN: {
-      uint16_t g = rgb565(120, 255, 180), gd = rgb565(0, 140, 80);
-      int p = (now / 12) % 232, x = 6 + (p < 116 ? p : 232 - p);
-      int hh = FACE_Y1 - FACE_Y0 - 3;
-      cv->drawFastVLine(x - 1, FACE_Y0 + 2, hh, gd); cv->drawFastVLine(x + 1, FACE_Y0 + 2, hh, gd);
-      cv->drawFastVLine(x, FACE_Y0 + 2, hh, g);
-      for (int i = 0; i < 2; i++) {                    // corner brackets
-        int bx = i ? 121 : 3, dx = i ? -6 : 6;
-        cv->drawFastHLine(bx, FACE_Y0 + 3, dx, g);  cv->drawFastVLine(bx, FACE_Y0 + 3, 6, g);
-        cv->drawFastHLine(bx, FACE_Y1 - 3, dx, g);  cv->drawFastVLine(bx, FACE_Y1 - 8, 6, g);
-      }
-      break;
-    }
     case MOOD_CUTE: {
-      uint16_t pink = rgb565(255, 235, 245);
-      cv->fillRoundRect(14, 72, 15, 7, 3, rgb565(255, 90, 140));
-      cv->fillRoundRect(99, 72, 15, 7, 3, rgb565(255, 90, 140));
-      static const int8_t hx[3] = {104, 22, 98};
+      cv->fillRoundRect(22, 82, 15, 7, 3, rgb565(255, 90, 140));
+      cv->fillRoundRect(123, 82, 15, 7, 3, rgb565(255, 90, 140));
+      static const int8_t hx[3] = {136, 24, 128};
       for (int i = 0; i < 3; i++) {
         float ph = fmodf(now / 1000.0f + i * 0.6f, 1.8f) / 1.8f;
-        heart(hx[i], FACE_Y1 - 12 - (int)(ph * 50), 2 + (i == 0), pink);
+        heart(hx[i], 110 - (int)(ph * 80), 2 + (i == 0), rgb565(255, 235, 245));
       }
       break;
     }
-    case MOOD_PROC:
-      for (int i = 0; i < 3; i++)
-        cv->fillCircle(52 + i * 12, FACE_Y0 + 8 - (((now / 150) % 3 == (uint32_t)i) ? 3 : 0), 2, W);
-      break;
-    case MOOD_UP: case MOOD_DOWN: {
-      bool up = (m == MOOD_UP);
-      int o = (now / 60) % 12;
-      uint16_t c = up ? rgb565(255, 230, 120) : rgb565(190, 235, 255);
-      for (int i = 0; i < 2; i++) {
-        int x = i ? 114 : 14;
-        if (up) {
-          int y = 70 - o * 3;
-          cv->fillTriangle(x, y - 8, x - 6, y, x + 6, y, c); cv->fillRect(x - 2, y, 5, 7, c);
-        } else {
-          int y = 40 + o * 3;
-          cv->fillTriangle(x, y + 8, x - 6, y, x + 6, y, c); cv->fillRect(x - 2, y - 7, 5, 7, c);
-        }
-      }
-      break;
-    }
-    case MOOD_FANX:
-      for (int i = 0; i < 3; i++) {
-        int xo = (now / 8 + i * 30) % 60;
-        cv->drawFastHLine(8 + xo, 36 + i * 12, 14, rgb565(200, 240, 255));
-      }
-      drawFanIcon(112, FACE_Y0 + 10, true, now, W);
-      break;
     default: break;
   }
 }
 
-static void textAt(const char *s, int x, int y, uint16_t col, uint8_t size = 1) {
-  cv->setFont(NULL); cv->setTextSize(size); cv->setTextColor(col); cv->setCursor(x, y); cv->print(s);
-}
-static void textCenter(const char *s, int cx, int y, uint16_t col, uint8_t size = 1) {
-  int16_t x1, y1; uint16_t w, h;
-  cv->setFont(NULL); cv->setTextSize(size);
-  cv->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
-  cv->setTextColor(col); cv->setCursor(cx - w / 2 - x1, y); cv->print(s);
-}
-
-static void drawBar(int x, int y, int w, int h, float frac, uint16_t col) {
-  cv->drawRoundRect(x, y, w, h, 2, 0x4A69);
-  int f = (int)((w - 2) * clampf(frac, 0, 1));
-  if (f > 0) cv->fillRoundRect(x + 1, y + 1, f, h - 2, 1, col);
-}
-static uint16_t heatColor(float f) {             // green -> yellow -> red
-  f = clampf(f, 0, 1);
-  return f < 0.5f ? rgb565((int)(f * 2 * 255), 220, 40) : rgb565(255, (int)((1 - (f - 0.5f) * 2) * 220), 30);
-}
-static uint16_t chColor(int i) {                 // each channel has its own color
-  switch (i) {
-    case 0:  return rgb565(80, 200, 255);
-    case 1:  return rgb565(110, 230, 120);
-    case 2:  return rgb565(255, 200, 60);
-    default: return rgb565(255, 110, 90);
-  }
-}
-
-// calibration UI state
-static bool calUi = false;
-static int  calSel = 0;                          // 0 Offset,1 Fan min,2 Airflow,3 Auto-off,4 Buzzer
-#define CAL_ITEMS 5
-
-static void drawTopBar(uint32_t now, bool on, const char *status, uint16_t stCol, bool fanSpin) {
-  cv->fillRect(0, 0, SCR_W, 14, 0x0841);
-  cv->fillCircle(7, 7, 3, on ? rgb565(60, 230, 90) : rgb565(110, 110, 120));
-  textAt(on ? "ON" : "OFF", 14, 3, on ? rgb565(60, 230, 90) : rgb565(150, 150, 160));
-  textCenter(status, 76, 3, stCol);
-  drawFanIcon(119, 7, fanSpin, now, rgb565(120, 200, 255));
-}
-
-static void drawInfo(const SensorSnap &s, Mode m, uint32_t now) {
-  char b[24];
-  if (calUi) {
-    textCenter("CALIBRATION", 64, 96, rgb565(255, 210, 60), 1);
-    char l[CAL_ITEMS][22];
-    snprintf(l[0], 22, "Offset  %+d C", (int)g_offset);
-    snprintf(l[1], 22, "Fan min %d %%", (int)g_fanMinPct);
-    snprintf(l[2], 22, "Airflow cal: %s", g_calOn ? "ON" : "OFF");
-    if (autoOffMin) snprintf(l[3], 22, "Auto-off %d min", autoOffMin);
-    else snprintf(l[3], 22, "Auto-off OFF");
-    snprintf(l[4], 22, "Buzzer: %s", buzzMute ? "MUTE" : "ON");
-    for (int i = 0; i < CAL_ITEMS; i++) {
-      int y = 105 + i * 9;
-      if (i == calSel) cv->fillRect(0, y - 1, SCR_W, 9, rgb565(40, 50, 90));
-      textAt(l[i], 6, y, i == calSel ? WHITE : rgb565(170, 175, 200));
-    }
-    char r[28];
-    snprintf(r, sizeof r, "Raw %.1fC  Use %lu.%luh", isnan(s.raw) ? 0.0f : s.raw,
-             (unsigned long)(runMin / 60), (unsigned long)((runMin % 60) / 6));
-    textAt(r, 6, 151, rgb565(120, 200, 255));
-    return;
-  }
-  // current temp (big)
-  cv->setFont(&FreeSansBold12pt7b);
-  uint16_t tc = rgb565(120, 210, 255);
-  if (s.valid) {
-    float dsp = s.real;
-    if (fabsf(setpointC - dsp) <= 5 && m == M_HEAT) tc = rgb565(70, 240, 110);
-    else if (dsp > 150) tc = rgb565(255, 150, 40);
-    else if (dsp > 60) tc = rgb565(255, 220, 80);
-    snprintf(b, sizeof b, "%d", (int)lroundf(dsp));
-  } else { tc = rgb565(255, 70, 70); snprintf(b, sizeof b, "---"); }
-  cv->setTextColor(tc); cv->setCursor(3, 120); cv->print(b);
-  int16_t x1, y1; uint16_t tw, th; cv->getTextBounds(b, 3, 120, &x1, &y1, &tw, &th);
-  cv->setFont(NULL);
-  cv->drawCircle(3 + tw + 5, 104, 1, tc); textAt("C", 3 + tw + 9, 101, tc);
-  // set temp
-  textAt("SET", 82, 99, rgb565(150, 160, 190));
-  snprintf(b, sizeof b, "%d", setpointC);
-  textAt(b, 82, 109, WHITE, 2);
-  cv->drawCircle(82 + (int)strlen(b) * 12 + 3, 110, 1, WHITE);
-  // channel badge
-  snprintf(b, sizeof b, "CH%d", curCh + 1);
-  cv->fillRoundRect(103, 98, 24, 10, 3, chColor(curCh));
-  textCenter(b, 115, 99, 0x0000);
-
-  // fan bar
-  textAt("FAN", 2, 128, rgb565(120, 200, 255));
-  drawBar(30, 127, 66, 9, fanCmdPct / 100.0f, rgb565(60, 170, 255));
-  snprintf(b, sizeof b, "%3d%%", fanCmdPct); textAt(b, 100, 128, WHITE);
-  // heater bar
-  float hd = g_outHeater;
-  textAt("HEAT", 2, 139, rgb565(255, 170, 70));
-  drawBar(30, 138, 66, 9, hd / 100.0f, heatColor(hd / 100.0f));
-  snprintf(b, sizeof b, "%3d%%", (int)lroundf(hd)); textAt(b, 100, 139, WHITE);
-
-  // mode chips
-  if (m == M_FAULT) {
-    cv->fillRoundRect(1, 150, 126, 10, 3, rgb565(200, 20, 20));
-    textCenter(faultName(g_fault), 64, 152, WHITE);
-    return;
-  }
-  struct Chip { const char *t; bool act; uint16_t col; } chips[4] = {
-    {"PEAK", m == M_HEAT && peakActive, rgb565(255, 120, 20)},
-    {"NORM", m == M_HEAT && !peakActive, rgb565(60, 220, 120)},
-    {"COOL", m == M_COOL, rgb565(80, 170, 255)},
-    {"SLP",  m == M_SLEEP, rgb565(160, 130, 255)}};
-  for (int i = 0; i < 4; i++) {
-    int x = 1 + i * 32;
-    if (chips[i].act) { cv->fillRoundRect(x, 150, 30, 10, 3, chips[i].col); textCenter(chips[i].t, x + 15, 152, 0x0000); }
-    else { cv->drawRoundRect(x, 150, 30, 10, 3, 0x39E7); textCenter(chips[i].t, x + 15, 152, 0x6B4D); }
-  }
-}
-
-// big overlay shown while the channel changes
-static void drawChToast(uint32_t now) {
-  if ((int32_t)(chToastUntil - now) <= 0) return;
-  uint16_t col = chColor(curCh);
-  char b[16];
-  cv->fillRoundRect(14, 24, 100, 56, 6, 0x0000);
-  cv->drawRoundRect(14, 24, 100, 56, 6, col);
-  textCenter("CHANNEL", 64, 29, rgb565(150, 160, 190));
-  snprintf(b, sizeof b, "CH%d", curCh + 1);
-  textCenter(b, 64, 39, col, 3);
-  snprintf(b, sizeof b, "%dC  %d%%", setpointC, fanCmdPct);
-  textCenter(b, 64, 67, WHITE);
-}
-
-// ---- scene director: random Sleep / Idle animation sequences ----
+// ---- scene director: random Sleep animation sequences ----
 struct Phase { uint8_t m; uint16_t ms; };
 struct Scene { const Phase *p; uint8_t n; };
 #define SCN(a) {a, (uint8_t)(sizeof(a) / sizeof(a[0]))}
 
-// Sleep scenes (M_SLEEP): slow doze, deep sleep, dream, peek, yawn, startle ...
-static const Phase SL0[] = {{MOOD_SLEEPY,1400},{MOOD_SLEEP,1000},{MOOD_DEEP,6500}};                 // slowly falling asleep
-static const Phase SL1[] = {{MOOD_SLEEP,2500},{MOOD_SLEEPY,600},{MOOD_SLEEP,2200}};                 // light sleep
-static const Phase SL2[] = {{MOOD_SLEEP,900},{MOOD_DREAM,7000},{MOOD_SLEEP,1200}};                  // dreaming
-static const Phase SL3[] = {{MOOD_SLEEPY,500},{MOOD_CURIOUS,1700},{MOOD_SLEEPY,800},{MOOD_SLEEP,1200}}; // sudden peek
-static const Phase SL4[] = {{MOOD_SLEEPY,600},{MOOD_WAKE,800},{MOOD_LOOK,1800},{MOOD_SLEEPY,1000},{MOOD_SLEEP,1500}}; // wakes, looks around, sleeps again
-static const Phase SL5[] = {{MOOD_CURIOUS,1700},{MOOD_SLEEPY,1100},{MOOD_SLEEP,2200}};              // curious, then back to sleep
-static const Phase SL6[] = {{MOOD_SLEEP,1500},{MOOD_CUTE,1200},{MOOD_SLEEPY,800},{MOOD_SLEEP,2000}}; // cute reaction in sleep
-static const Phase SL7[] = {{MOOD_SLEEPY,900},{MOOD_YAWN,1800},{MOOD_SLEEP,1200},{MOOD_DEEP,3500}}; // yawn
-static const Phase SL8[] = {{MOOD_DEEP,9000}};                                                       // deep sleep
-static const Phase SL9[] = {{MOOD_DEEP,2500},{MOOD_SURPRISE,500},{MOOD_SLEEPY,900},{MOOD_SLEEP,1500}}; // startled, back to sleep
-static const Scene SLEEP_SC[] = {SCN(SL0),SCN(SL1),SCN(SL2),SCN(SL3),SCN(SL4),SCN(SL5),SCN(SL6),SCN(SL7),SCN(SL8),SCN(SL9)};
+static const Phase SL0[]  = {{MOOD_SLEEPY,1400},{MOOD_SLEEP,1000},{MOOD_DEEP,6500}};                // slowly falling asleep
+static const Phase SL1[]  = {{MOOD_SLEEP,2500},{MOOD_SLEEPY,600},{MOOD_SLEEP,2200}};                // light sleep
+static const Phase SL2[]  = {{MOOD_SLEEP,900},{MOOD_DREAM,7000},{MOOD_SLEEP,1200}};                 // dreaming
+static const Phase SL3[]  = {{MOOD_SLEEPY,500},{MOOD_CURIOUS,1700},{MOOD_SLEEPY,800},{MOOD_SLEEP,1200}}; // sudden peek
+static const Phase SL4[]  = {{MOOD_SLEEPY,600},{MOOD_OPEN,800},{MOOD_LOOK,1800},{MOOD_SLEEPY,1000},{MOOD_SLEEP,1500}}; // wakes, looks around
+static const Phase SL5[]  = {{MOOD_SLEEPY,700},{MOOD_SNIFF,2400},{MOOD_SLEEPY,800},{MOOD_SLEEP,1500}};  // sniffs the air
+static const Phase SL6[]  = {{MOOD_SLEEP,1500},{MOOD_CUTE,1400},{MOOD_SLEEPY,800},{MOOD_SLEEP,2000}};   // cute reaction
+static const Phase SL7[]  = {{MOOD_SLEEPY,900},{MOOD_YAWN,2200},{MOOD_SLEEP,1200},{MOOD_DEEP,3500}};   // yawn
+static const Phase SL8[]  = {{MOOD_DEEP,9000}};                                                         // deep sleep
+static const Phase SL9[]  = {{MOOD_DEEP,2500},{MOOD_SURPRISE,700},{MOOD_SLEEPY,900},{MOOD_SLEEP,1500}}; // startled
+static const Phase SL10[] = {{MOOD_SLEEP,1200},{MOOD_HAPPY,1500},{MOOD_RELAX,1000},{MOOD_SLEEPY,700},{MOOD_SLEEP,1500}}; // giggles
+static const Phase SL11[] = {{MOOD_SLEEPY,600},{MOOD_THINK,2200},{MOOD_SLEEPY,800},{MOOD_SLEEP,1500}}; // thinking
+static const Scene SLEEP_SC[] = {SCN(SL0),SCN(SL1),SCN(SL2),SCN(SL3),SCN(SL4),SCN(SL5),SCN(SL6),SCN(SL7),SCN(SL8),SCN(SL9),SCN(SL10),SCN(SL11)};
 static const uint8_t SLEEP_N = sizeof(SLEEP_SC) / sizeof(SLEEP_SC[0]);
-
-// Idle scenes (heater ON, no input for a long time): limited and cute; eyes never fully close
-static const Phase ID0[] = {{MOOD_CURIOUS,2000},{MOOD_NORMAL,600}};
-static const Phase ID1[] = {{MOOD_THINK,2400},{MOOD_NORMAL,500}};
-static const Phase ID2[] = {{MOOD_RELAX,3200}};
-static const Phase ID3[] = {{MOOD_SCAN,2600},{MOOD_NORMAL,500}};
-static const Phase ID4[] = {{MOOD_HAPPY,1500}};
-static const Phase ID5[] = {{MOOD_SURPRISE,800},{MOOD_CURIOUS,1400},{MOOD_NORMAL,400}};
-static const Phase ID6[] = {{MOOD_LOOK,3200},{MOOD_NORMAL,400}};
-static const Phase ID7[] = {{MOOD_SLEEPY,2600},{MOOD_NORMAL,900}};     // drowsy (half-closed eyes only)
-static const Phase ID8[] = {{MOOD_CUTE,1500},{MOOD_NORMAL,500}};
-static const Phase ID9[] = {{MOOD_PROC,1200},{MOOD_HAPPY,900}};
-static const Scene IDLE_SC[] = {SCN(ID0),SCN(ID1),SCN(ID2),SCN(ID3),SCN(ID4),SCN(ID5),SCN(ID6),SCN(ID7),SCN(ID8),SCN(ID9)};
-static const uint8_t IDLE_N = sizeof(IDLE_SC) / sizeof(IDLE_SC[0]);
 
 struct Director { int8_t scene, last, forced; uint8_t ph; uint32_t phEnd, gapEnd; bool active, inGap; };
 static Director dirSleep = {-1, -1, 0, 0, 0, 0, false, false};
-static Director dirIdle  = {-1, -1, -1, 0, 0, 0, false, false};
 static void dirReset(Director &d, int8_t forced) {
   d.scene = -1; d.forced = forced; d.ph = 0; d.phEnd = 0; d.gapEnd = 0; d.active = false; d.inGap = false;
 }
 static Mood runDirector(Director &d, const Scene *sc, uint8_t n, uint32_t now, Mood rest,
-                        uint16_t gMin, uint16_t gMax, int8_t bias) {
+                        uint16_t gMin, uint16_t gMax) {
   if (!d.active) {
-    if (d.inGap && (int32_t)(d.gapEnd - now) > 0) return rest;     // pause between two scenes
+    if (d.inGap && (int32_t)(d.gapEnd - now) > 0) return rest;
     d.inGap = false;
     int8_t pick;
     if (d.forced >= 0) { pick = d.forced; d.forced = -1; }
-    else if (bias >= 0 && random(0, 3) == 0) pick = bias;
     else { do { pick = (int8_t)random(0, n); } while (pick == d.last && n > 1); }
     d.scene = pick; d.last = pick; d.ph = 0; d.active = true;
     d.phEnd = now + (uint32_t)sc[pick].p[0].ms * random(80, 126) / 100;
@@ -1380,6 +1209,35 @@ static Mood runDirector(Director &d, const Scene *sc, uint8_t n, uint32_t now, M
   return (Mood)sc[d.scene].p[d.ph].m;
 }
 
+static void drawSleepScreen(uint32_t now, float dt) {
+  uint32_t idle = now - lastActivityMs;
+  static Mode prevMode = M_COOL;
+  if (mode != prevMode) { prevMode = mode; dirReset(dirSleep, 0); }
+
+  Mood mood;
+  if (idle < 3000)       mood = MOOD_RELAX;        // just touched: awake and calm
+  else if (idle < 10000) mood = MOOD_SLEEPY;       // drowsy (before the backlight dims)
+  else mood = runDirector(dirSleep, SLEEP_SC, SLEEP_N, now, MOOD_SLEEP, 600, 2000);
+  if (idle < 10000) dirReset(dirSleep, 0);
+
+  eyeC = PAL[eyeColIdx]; fxC = PAL[fxColIdx];
+  eyesUpdate(dt, now, mood);
+  cv->fillScreen(0x0000);                           // pure black background
+
+  int look = (int)lroundf(eyes.lookX * 8.0f), lookV = (int)lroundf(eyes.lookY * 6.0f);
+  float cy = 56 + lookV + eyes.bob;
+  float hm = 1.0f + eyes.cur.asym * 0.25f;
+  float half = eyes.cur.h * max(hm, 2.0f - hm) * 0.5f;
+  cy = clampf(cy, 4 + half, 86.0f - half);          // keep tall eyes clear of the mouth
+  drawEye(80 - 30 + look, cy, +1.0f, hm);
+  drawEye(80 + 30 + look, cy, -1.0f, 2.0f - hm);
+  drawMouth(mood, now);
+  drawDecor(mood, now);
+}
+
+// ---------------------------------------------------------------------
+//  Frame
+// ---------------------------------------------------------------------
 static uint32_t lastFrameMs = 0;
 static void uiFrame(uint32_t now) {
   float dt = clampf((now - lastFrameMs) / 1000.0f, 0.001f, 0.1f);
@@ -1392,87 +1250,22 @@ static void uiFrame(uint32_t now) {
   } else dispT = NAN;
   SensorSnap sd = s; if (s.valid) sd.real = dispT;
 
-  uint32_t idle = now - lastActivityMs;
-  Mood mood = MOOD_NORMAL;
-  const char *status = ""; uint16_t stCol = WHITE; bool on = (mode == M_HEAT);
-  static char stBuf[16];
-  static Mode prevMode = M_COOL; static bool wakeSlow = false;
-  if (mode != prevMode) {
-    wakeSlow = (mode == M_HEAT && prevMode == M_SLEEP);       // eyes open slowly when waking from sleep
-    prevMode = mode; dirReset(dirSleep, 0); dirReset(dirIdle, -1);
-  }
-  bool idleEligible = false;
-
-  // ===== priority: 1) FAULT  2) machine state  3) user reaction  4) Idle/Sleep decoration =====
-  switch (mode) {
-    case M_FAULT: mood = MOOD_FAULT; status = "FAULT"; stCol = rgb565(255, 90, 90); break;
-    case M_SLEEP:
-      status = "SLEEP"; stCol = rgb565(170, 150, 255);
-      if (idle < 3000)       mood = MOOD_RELAX;               // user just touched it: awake and calm
-      else if (idle < 10000) mood = MOOD_SLEEPY;              // drowsy (before the backlight dims)
-      else mood = runDirector(dirSleep, SLEEP_SC, SLEEP_N, now, MOOD_SLEEP, 600, 2000, -1);
-      break;
-    case M_COOL:  mood = MOOD_COOL;  status = "COOLING"; stCol = rgb565(110, 190, 255); break;
-    default:
-      if (now < wakeUntil) {
-        mood = (wakeSlow && wakeUntil - now > 700) ? MOOD_SLEEPY : MOOD_WAKE;
-        status = "WAKING"; stCol = WHITE;
-      }
-      else if (now < reachedUntil) { mood = MOOD_REACHED; status = "READY"; stCol = rgb565(120, 255, 140); }
-      else if (peakActive) { mood = MOOD_PEAK; status = "PEAK POWER"; stCol = rgb565(255, 150, 40); }
-      else {
-        mood = MOOD_NORMAL; status = g_outHeater > 1 ? "HEATING" : "HOLD"; stCol = rgb565(110, 240, 190);
-        if (!autoWarnSec && idle >= IDLE_ANIM_MS) {           // user inactive for long: limited idle robot
-          idleEligible = true;
-          mood = runDirector(dirIdle, IDLE_SC, IDLE_N, now, MOOD_NORMAL, 3000, 8000, idle > 90000 ? 7 : -1);
-        }
-      }
-      if (autoWarnSec) {                                       // auto-off countdown (highest priority text)
-        snprintf(stBuf, sizeof stBuf, "OFF IN %ds", autoWarnSec);
-        status = stBuf; stCol = ((now / 500) & 1) ? rgb565(255, 200, 60) : WHITE;
-      }
-  }
-  if (mode != M_SLEEP || idle < 10000) dirReset(dirSleep, 0);
-  if (!idleEligible) dirReset(dirIdle, -1);
-
-  // ---- reaction to user setting changes: quick, short, eye area only ----
-  // 0-450ms: Temp up / Temp down / Fan  ->  -800ms: Processing  ->  -1400ms: short Happy confirmation
-  uint32_t re = now - lastReactMs;
-  if (reactKind && re < 1400 && mode != M_FAULT) {
-    if (re < 450) mood = (reactKind == 1) ? MOOD_UP : (reactKind == 2 ? MOOD_DOWN : MOOD_FANX);
-    else if (re < 800) mood = MOOD_PROC;
-    else mood = MOOD_HAPPY;
-  }
-
-  bool limited = (mode == M_HEAT || mode == M_COOL) && idle < IDLE_ANIM_MS;   // user is working => reduced movement
-  if (mode == M_FAULT && ((now / 400) & 1)) { eyes.bg[0][0] = 190; }          // alarm flash
-
-  eyesUpdate(dt, now, mood, now < adjustUntil && mode != M_SLEEP, limited);
-  drawBackground();
-
-  int look = (int)lroundf(eyes.lookX * 7.0f), lookV = (int)lroundf(eyes.lookY * 5.0f);
-  float cy = FACE_CY + lookV + eyes.bob;
-  if (mood == MOOD_FAULT) { drawXEye(64 - 24, (int)FACE_CY, 12); drawXEye(64 + 24, (int)FACE_CY, 12); }
+  if (calUi) drawSettings(s);
   else {
-    float hm = 1.0f + eyes.cur.asym * 0.25f;
-    // keep tall eyes inside the face area and clear of the mouth (mouth starts at y~80)
-    float half = eyes.cur.h * max(hm, 2.0f - hm) * 0.5f;
-    cy = clampf(cy, FACE_Y0 + 3 + half, 79.0f - half);
-    drawEye(64 - 24 + look, cy, +1.0f, hm);
-    drawEye(64 + 24 + look, cy, -1.0f, 2.0f - hm);
+    bool eyesMode = (mode == M_SLEEP);
+#if EYES_DURING_COOL
+    eyesMode = eyesMode || (mode == M_COOL);
+#endif
+    // while the user turns an encoder / changes channel the normal UI is shown, even in sleep
+    if (now < adjustUntil || now < chToastUntil) eyesMode = false;
+    if (eyesMode) drawSleepScreen(now, dt);
+    else drawMainUI(sd, now);
   }
-  drawMouth(mood, now);
-  drawDecor(mood, now);
-  if (mood == MOOD_FAULT) textCenter(faultName(g_fault), 64, 80, WHITE);
-  drawChToast(now);
-  drawTopBar(now, on, status, stCol, g_outFan > 1);
-  drawInfo(sd, mode, now);          // Temp / SET / Fan / Heater / chips always at the bottom
-
   tft.drawRGBBitmap(0, 0, cv->getBuffer(), SCR_W, SCR_H);
 }
 
 // =====================================================================
-//  User input handling (encoders, channels, calibration menu)
+//  User input handling (encoders, channels, settings menu)
 // =====================================================================
 static uint32_t comboStartMs = 0;
 static bool comboSeen = false;
@@ -1480,7 +1273,6 @@ static void handleEncoders(uint32_t now) {
   encPollSwitch(encT, now); encPollSwitch(encF, now);
   int32_t dT = encTake(encT), dF = encTake(encF);
 
-  // holding both encoder buttons for 2 seconds opens the calibration menu
   if (encT.swStable && encF.swStable) {
     comboSeen = true;
     if (!comboStartMs) comboStartMs = now;
@@ -1490,7 +1282,7 @@ static void handleEncoders(uint32_t now) {
   bool tShort = encT.swShortEvent, fShort = encF.swShortEvent;
   encT.swShortEvent = encF.swShortEvent = false;
   encT.swPressedEvent = encF.swPressedEvent = false;
-  if (comboSeen) {                                  // short presses are ignored during/after the combo
+  if (comboSeen) {
     tShort = fShort = false;
     if (!encT.swStable && !encF.swStable) comboSeen = false;
   }
@@ -1505,6 +1297,8 @@ static void handleEncoders(uint32_t now) {
         case 2: g_calOn = (d > 0); break;
         case 3: autoOffMin = clampi(autoOffMin + d * 5, 0, 120); break;
         case 4: buzzMute = (d < 0); break;
+        case 5: eyeColIdx = ((eyeColIdx + d) % PAL_N + PAL_N) % PAL_N; break;
+        case 6: fxColIdx  = ((fxColIdx + d) % PAL_N + PAL_N) % PAL_N; break;
       }
       markDirty(now);
     }
@@ -1513,21 +1307,18 @@ static void handleEncoders(uint32_t now) {
     return;
   }
 
-  // ---- channel change ----
   if (tShort) applyChannel((curCh + 1) % NUM_CH, now, true);
   else if (fShort) applyChannel((curCh + NUM_CH - 1) % NUM_CH, now, true);
 
   if (dT) {
-    int st = encSteps(encT, dT, now, 4);            // evaluated once (not inside a macro)
+    int st = encSteps(encT, dT, now, 4);
     setpointC = clampi(setpointC + st * SET_STEP_C, SET_MIN_C, SET_MAX_C);
     g_setpoint = setpointC; syncChannel(); markDirty(now); adjustUntil = now + 1300; activity(now);
-    if (st) { reactKind = st > 0 ? 1 : 2; lastReactMs = now; }
   }
   if (dF) {
     int st = encSteps(encF, dF, now, 2);
     fanCmdPct = clampi(fanCmdPct + st * FAN_STEP_PCT, FAN_MIN_PCT, FAN_MAX_PCT);
     syncChannel(); markDirty(now); adjustUntil = now + 1300; activity(now);
-    reactKind = 3; lastReactMs = now;
   }
 }
 
@@ -1539,7 +1330,7 @@ static void serialCmd(char *l) {
   float a, b, c; int n, fi, ti, v, cn, ct, cf;
   if (!strcmp(l, "help")) {
     Serial.println(F("set N | fan N | offset N | fanmin N | cal 0/1 | calrow F T V | caltbl | calreset | pid kp ki kd | on | off | save"));
-    Serial.println(F("ch N(1-4) | chset N T F | chlist | chreset | autooff MIN(0=off) | mute 0/1"));
+    Serial.println(F("ch N(1-4) | chset N T F | chlist | chreset | autooff MIN(0=off) | mute 0/1 | eyecol 0-7 | fxcol 0-7"));
   }
   else if (sscanf(l, "set %d", &n) == 1)    { setpointC = clampi(n, SET_MIN_C, SET_MAX_C); g_setpoint = setpointC; syncChannel(); markDirty(millis()); }
   else if (sscanf(l, "fan %d", &n) == 1)    { fanCmdPct = clampi(n, FAN_MIN_PCT, FAN_MAX_PCT); syncChannel(); markDirty(millis()); }
@@ -1573,6 +1364,8 @@ static void serialCmd(char *l) {
   }
   else if (sscanf(l, "autooff %d", &n) == 1) { autoOffMin = clampi(n, 0, 120); markDirty(millis()); }
   else if (sscanf(l, "mute %d", &n) == 1)    { buzzMute = n != 0; markDirty(millis()); }
+  else if (sscanf(l, "eyecol %d", &n) == 1)  { eyeColIdx = clampi(n, 0, PAL_N - 1); markDirty(millis()); }
+  else if (sscanf(l, "fxcol %d", &n) == 1)   { fxColIdx = clampi(n, 0, PAL_N - 1); markDirty(millis()); }
   else if (!strcmp(l, "on"))  { if (mode != M_HEAT) toggleReq = true; }
   else if (!strcmp(l, "off")) { if (mode == M_HEAT) toggleReq = true; }
   else if (!strcmp(l, "save")) saveSettings();
@@ -1601,7 +1394,6 @@ static void serialStatus(uint32_t now) {
 //  setup / loop
 // =====================================================================
 void setup() {
-  // heater off first of all
   pinMode(PIN_HEATER, OUTPUT); digitalWrite(PIN_HEATER, LOW);
   pinMode(PIN_BUZZER, OUTPUT); digitalWrite(PIN_BUZZER, LOW);
   Serial.begin(115200);
@@ -1611,7 +1403,7 @@ void setup() {
   pinMode(PIN_TC_SO, INPUT);
   pinMode(PIN_TOUCH, INPUT);
   pinMode(PIN_REED, INPUT_PULLUP);
-  touchLast = touchStable = (digitalRead(PIN_TOUCH) == HIGH);   // no toggle at boot
+  touchLast = touchStable = (digitalRead(PIN_TOUCH) == HIGH);
   reedLast = reedStable = (digitalRead(PIN_REED) == LOW);
 
   loadSettings();
@@ -1622,7 +1414,6 @@ void setup() {
   PWM_SETUP(PIN_FAN, CH_FAN, FAN_PWM_HZ, 10);          PWM_WRITE(PIN_FAN, CH_FAN, 0);
   PWM_SETUP(PIN_TFT_BL, CH_BL, 5000, 8);               PWM_WRITE(PIN_TFT_BL, CH_BL, 255);
 
-  // hardware task watchdog (3 s)
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   esp_task_wdt_config_t wc = {.timeout_ms = 3000, .idle_core_mask = 0, .trigger_panic = true};
   if (esp_task_wdt_reconfigure(&wc) != ESP_OK) esp_task_wdt_init(&wc);
@@ -1634,7 +1425,7 @@ void setup() {
   xTaskCreatePinnedToCore(safetyTask, "safety", 6144, NULL, 5, NULL, 0);
 
   tft.initR(TFT_TAB);
-  tft.setRotation(0);
+  tft.setRotation(TFT_ROTATION);
   tft.invertDisplay(TFT_INVERT);
   tft.setSPISpeed(TFT_SPI_HZ);
   tft.fillScreen(0x0000);
@@ -1644,7 +1435,7 @@ void setup() {
   encBegin(encT); encBegin(encF);
   randomSeed(esp_random());
   activity(millis());
-  Serial.println(F("SMD Blower ESP32 v4 ready. type 'help'"));
+  Serial.println(F("SMD Blower ESP32 v5 ready. type 'help'"));
 }
 
 void loop() {
@@ -1673,7 +1464,6 @@ void loop() {
     if (blLevel != 255) setBacklight(255);
   }
 
-  // 30 FPS awake, 20 FPS while the sleep animation is visible, slower when dimmed/off
   uint32_t period = !sleeping ? 33 : (blLevel == 255 ? 50 : (blLevel ? 100 : 250));
   if (!(sleeping && blLevel == 0 && now - lastFrameMs < 1000) && now - lastFrameMs >= period) uiFrame(now);
 
